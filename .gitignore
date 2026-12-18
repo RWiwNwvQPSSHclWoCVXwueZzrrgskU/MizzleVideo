@@ -1,0 +1,6 @@
+*.app
+*.zip
+.build_tmp/
+.vlc_download/
+VLCKit*
+.DS_Store
