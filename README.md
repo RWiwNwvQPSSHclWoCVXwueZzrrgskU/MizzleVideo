@@ -43,8 +43,13 @@ Mizzle vault still play in Mizzle itself.
 ### Install
 
 Download `Mizzle Video.zip`, unzip, and move `Mizzle Video.app` to your Applications folder.
-The app is ad-hoc signed; on first launch, right-click it and choose **Open** to get past Gatekeeper.
 Needs macOS 13 or later.
+
+### Opening it the first time
+
+The app is ad-hoc signed but not notarized by Apple (that needs a paid developer account), so macOS
+warns you the first time you open it. Right-click the app and choose **Open**. If macOS still won't
+open it, go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
 
 ## Building
 
@@ -61,3 +66,17 @@ and zips it for sharing (add `--no-open` to stop it opening the app afterwards).
 the unpacked folder or `VLCKit.framework` next to `build.sh`, or put the `VLCKit-master` source
 folder there and the script downloads the built version once. Without it the app still builds and
 plays the formats macOS supports. VLCKit is not stored in this repo.
+
+## VLCKit
+
+The release of Mizzle Video includes **VLCKit** by VideoLAN, which is licensed under the
+GNU Lesser General Public License v2.1 or later. Its licence is in
+[LICENSE-VLCKit.txt](LICENSE-VLCKit.txt) and its source code is at
+https://code.videolan.org/videolan/VLCKit. It sits inside the app as a separate framework
+(`Mizzle Video.app/Contents/Frameworks/VLCKit.framework`) and can be replaced with your own build.
+Mizzle Video is not affiliated with VideoLAN.
+
+## Licence
+
+Released under the GNU General Public License v3.0. See [LICENSE](LICENSE). This software comes with
+no warranty.
