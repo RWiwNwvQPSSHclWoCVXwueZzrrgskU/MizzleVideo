@@ -1,4 +1,4 @@
-## Mizzle Video 1.1.1
+## Mizzle Video 1.1.2
 
 A video library and player for files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -52,6 +52,7 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 - **Click** the icon to show or hide the player.
 - **Right-click** it for play/pause, next, previous, mute, the library and Quit.
 - Video keeps playing after the window is closed.
+- The right-click menu shows how long the app has been running (**Uptime**).
 
 ### Coming from Mizzle
 
