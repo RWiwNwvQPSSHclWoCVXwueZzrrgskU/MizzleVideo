@@ -21,7 +21,7 @@ APP_NAME="Mizzle Video"
 EXEC_NAME="MizzleVideo"
 BUNDLE_ID="com.example.MizzleVideo"
 SOURCES=(main.swift Video.swift)
-VERSION="1.1"
+VERSION="1.1.1"
 MIN_MACOS="13.0"
 
 for f in "${SOURCES[@]}"; do
@@ -144,7 +144,7 @@ cat > "$APP_NAME.app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
 $ICON_PLIST
     <key>LSMinimumSystemVersion</key>
     <string>$MIN_MACOS</string>

@@ -1,4 +1,4 @@
-## Mizzle Video 1.1
+## Mizzle Video 1.1.1
 
 A video library and player for files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -13,6 +13,7 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 - Built for big collections: the list and the wall stay quick, list pictures are saved once, and
   **Get all covers** saves every series cover so the whole wall shows straight away.
 - Folders are looked through in the background (no freezing), with no limit on folder size.
+- The bottom row shows what is loading, then a **green light** that stays on once nothing is loading.
 - **Drag and drop** video files or folders onto the Videos window or the player to add them.
 
 ### Player
@@ -57,6 +58,10 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 On first launch, Mizzle Video copies your library, favourites, ratings and resume points from Mizzle.
 Bookmarks are now kept in `~/Library/Application Support/Mizzle Video/`. Videos stored inside the
 Mizzle vault still play in Mizzle itself.
+
+### What's new in 1.1.1
+
+- A green light in the Videos window's bottom row, with loading progress before it
 
 ### What's new in 1.1
 

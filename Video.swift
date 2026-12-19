@@ -3148,10 +3148,6 @@ struct VideoLibrarySheet: View {
     private var libraryBody: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                if store.scanning {
-                    ProgressView().progressViewStyle(.circular).controlSize(.small)
-                    Text("Looking for videos\u{2026}").font(.footnote).foregroundStyle(.secondary).fixedSize()
-                }
                 TextField("Search", text: $query).textFieldStyle(.roundedBorder)
                 Picker("View", selection: $viewMode) {
                     Image(systemName: "list.bullet").tag(0)
@@ -3235,8 +3231,10 @@ struct VideoLibrarySheet: View {
             // The buttons sit along the bottom, with the blue Mizzle Video Player button at the far right.
             Text("Plays ordinary video files straight from your Mac. Nothing is copied or changed. Your place in each video, favourites, ratings, bookmarks and notes are remembered on this Mac.")
                 .font(.footnote).foregroundStyle(.secondary)
-            HStack {
+            HStack(spacing: 12) {
                 Text("Select Video To Play").font(.headline)
+                // Loading progress, then a green light once nothing is loading (like Mizzle Audio).
+                VideoLoadIndicator()
                 Spacer()
                 Button("Add files…", action: openFiles)
                 Button("Show playlists") { savedLists = VideoQueue.saved(); showPlaylists.toggle() }
@@ -3476,6 +3474,7 @@ struct VideoAboutView: View {
                 "A Videos window with a list or a wall of series covers, Continue watching, favourites, ratings and watched folders.",
                 "Remembers where you stopped in every video. Clear empties Continue watching; Clear library\u{2026} empties the list (your video files are never deleted).",
                 "Folders are looked through in the background, so big folders don't freeze the window.",
+                "The bottom row shows what is loading, then a green light that stays on once nothing is loading.",
                 "Get all covers saves every series cover on this Mac, so the wall shows straight away. List pictures are saved too.",
                 "Drop video files or folders on the Videos window or the player to add them.",
             ])
@@ -3780,4 +3779,33 @@ struct VideoWindowDragArea: NSViewRepresentable {
     }
     func makeNSView(context: Context) -> NSView { DragView() }
     func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+/// Next to "Select Video To Play": a spinner while folders are looked through, a bar with a percentage while
+/// covers are made, and a small green light that stays on once nothing is loading.
+struct VideoLoadIndicator: View {
+    @ObservedObject private var store = VideoLibraryStore.shared
+    @ObservedObject private var covers = VideoCoverCache.shared
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let p = covers.fetchPercent {
+                ProgressView(value: Double(p), total: 100).progressViewStyle(.linear).frame(width: 110)
+                Text("Getting covers \(p)%").monospacedDigit()
+            } else if store.scanning {
+                ProgressView().progressViewStyle(.circular).controlSize(.small)
+                Text("Looking for videos\u{2026}")
+            } else {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: .green.opacity(0.7), radius: 3)
+                    .help("Nothing is loading")
+                    .accessibilityLabel("Nothing is loading")
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .fixedSize()
+    }
 }
