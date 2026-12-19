@@ -1,4 +1,4 @@
-## Mizzle Video 1.0
+## Mizzle Video 1.1
 
 A video library and player for files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -9,14 +9,28 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
   and **watched folders**.
 - Remembers where you stopped in every video. **Clear** empties Continue watching, and
   **Clear library…** empties the list (your video files are never deleted).
-- A **playlist** for playing videos one after another.
+- A **playlist** for playing videos one after another, on the left of the Videos window.
+- Built for big collections: the list and the wall stay quick, list pictures are saved once, and
+  **Get all covers** saves every series cover so the whole wall shows straight away.
+- Folders are looked through in the background (no freezing), with no limit on folder size.
+- **Drag and drop** video files or folders onto the Videos window or the player to add them.
 
 ### Player
 
 - Plays MP4 and MOV with macOS itself, and **MKV, AVI, WebM, WMV, FLV and more** with the bundled
   VLC engine (VLCKit).
-- Subtitles, **bookmarks** at any moment, and **screenshots** of the current frame saved to a folder.
-- **Playlist** button (⌘L) opens the Videos window; **Mizzle Video Player** (⌘1) brings the player back.
+- Audio and subtitle tracks, subtitle files, size, colour and timing; picture controls; chapters;
+  A–B loop; speed; a sleep timer; auto-play of the next video.
+- **Bookmarks** at any moment, and **screenshots** of the current frame saved to a folder.
+- **Skip intro**: mark a show's intro once (Intro menu) and a Skip intro button appears in every
+  episode, or have intros skipped automatically.
+- **Sound**: volume boost up to 300% (200% for VLC formats), and evening out loud and quiet parts.
+- **Preview while scrubbing**: point at the seek bar to see a picture of that moment (MP4 and MOV).
+- **Mini player** (⇧⌘M): a small video window that floats above everything, with controls when
+  you point at it.
+- Both windows keep their blue button in the bottom right: **Playlist** (⌘L) in the player opens
+  the Videos window, and **Mizzle Video Player** (⌘1) brings the player back.
+- **About** and **Help** (⌘?) list every feature and shortcut.
 
 | Key | Action |
 |---|---|
@@ -27,6 +41,10 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 | N / P | Next or previous video |
 | [ / ] | Slower or faster playback |
 | S / B | Screenshot / bookmark this moment |
+| , / . | Back or forward one frame |
+| I | Skip the intro |
+| ⇧⌘M | Mini player (Esc to leave it) |
+| ⌘? | Help and shortcuts |
 
 ### Menu bar
 
@@ -39,6 +57,15 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 On first launch, Mizzle Video copies your library, favourites, ratings and resume points from Mizzle.
 Bookmarks are now kept in `~/Library/Application Support/Mizzle Video/`. Videos stored inside the
 Mizzle vault still play in Mizzle itself.
+
+### What's new in 1.1
+
+- Skip intro, volume boost and sound levelling
+- Preview while scrubbing, and a mini player
+- About and Help windows
+- Faster library and cover wall, background folder scanning, no folder size limit
+- Drag and drop
+- Playlist on the left of the Videos window, buttons along the bottom
 
 ### Install
 
