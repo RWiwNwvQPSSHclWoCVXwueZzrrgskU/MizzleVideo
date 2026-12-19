@@ -99,6 +99,8 @@ final class VideoAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func previousVideo() { VideoQueue.shared.previous() }
     @objc private func toggleMute() { VideoQueue.shared.toggleMute() }
     @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func showAbout() { VideoAboutWindow.shared.show(tab: 0) }
+    @objc private func showHelp() { VideoAboutWindow.shared.show(tab: 1) }
 
     // MARK: Main menu
 
@@ -107,8 +109,7 @@ final class VideoAppDelegate: NSObject, NSApplicationDelegate {
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Mizzle Video",
-                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About Mizzle Video", action: #selector(showAbout), keyEquivalent: "").target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Mizzle Video", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others",
@@ -154,6 +155,14 @@ final class VideoAppDelegate: NSObject, NSApplicationDelegate {
         windowItem.submenu = window
         main.addItem(windowItem)
         NSApp.windowsMenu = window
+
+        // Help menu: opens the About window on its Shortcuts page
+        let helpItem = NSMenuItem()
+        let help = NSMenu(title: "Help")
+        help.addItem(withTitle: "Mizzle Video Help and Shortcuts", action: #selector(showHelp), keyEquivalent: "?").target = self
+        helpItem.submenu = help
+        main.addItem(helpItem)
+        NSApp.helpMenu = help
 
         NSApp.mainMenu = main
     }

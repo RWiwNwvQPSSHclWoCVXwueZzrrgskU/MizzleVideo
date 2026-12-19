@@ -18,6 +18,7 @@ import VLCKit
 import Speech
 import Vision
 import AVFoundation
+import MediaToolbox
 import CoreAudio
 import MediaPlayer
 import UserNotifications
@@ -121,11 +122,34 @@ final class VideoLibraryStore: ObservableObject {
         [.movie, .mpeg4Movie, .quickTimeMovie] + extensions.sorted().compactMap { UTType(filenameExtension: $0) }
     }
 
-    @Published var meta: [String: VideoMeta] = [:]
+    @Published var meta: [String: VideoMeta] = [:] { didSet { metaRevision &+= 1 } }
     @Published var folders: [String] = []
     @Published var library: [String] = []
-    @Published var files: [URL] = []
+    @Published var files: [URL] = [] { didSet { filesRevision &+= 1 } }
+    /// True while folders are being looked through for videos (in the background).
+    @Published private(set) var scanning = false
+    // Go up by one whenever `meta` or `files` change, so the library can keep its sorted lists until they do.
+    private(set) var metaRevision = 0
+    private(set) var filesRevision = 0
+    private var scanGeneration = 0
     private var thumbData: [String: Data] = [:]
+    private var noThumb = Set<String>()       // videos a picture couldn't be made from (asked again next launch)
+
+    /// Small pictures for the list, saved so they don't have to be made again every time the app opens.
+    static var thumbFolder: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return base.appendingPathComponent("Mizzle Video Thumbnails", isDirectory: true)
+    }
+
+    /// The saved picture's name: changes if the video file changes.
+    static func thumbKey(for url: URL) -> String {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        let stamp = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let text = "\(url.path)|\(size)|\(Int(stamp))"
+        return SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 
     init() {
         let d = UserDefaults.standard
@@ -139,31 +163,53 @@ final class VideoLibraryStore: ObservableObject {
         if let data = try? JSONEncoder().encode(meta) { UserDefaults.standard.set(data, forKey: "videoMeta") }
     }
 
-    private func saveLists() {
+    fileprivate func saveLists() {
         UserDefaults.standard.set(folders, forKey: "videoWatchedFolders")
         UserDefaults.standard.set(library, forKey: "videoLibraryFiles")
     }
 
+    /// Looks through the watched folders and the added files again. This runs in the background, so a big
+    /// folder doesn't freeze the window; the library updates when it's done.
     func rescan() {
-        let fm = FileManager.default
-        var found: [URL] = []
-        for folder in folders {
-            guard let walker = fm.enumerator(at: URL(fileURLWithPath: folder), includingPropertiesForKeys: nil,
-                                             options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
-            var seen = 0
-            for case let url as URL in walker {
-                seen += 1
-                if seen > 5000 { break }
-                if Self.extensions.contains(url.pathExtension.lowercased()) { found.append(url) }
+        scanGeneration += 1
+        let generation = scanGeneration
+        let folders = self.folders
+        let library = self.library
+        let known = Set(meta.keys)
+        scanning = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            var found: [URL] = []
+            for folder in folders {
+                guard let walker = fm.enumerator(at: URL(fileURLWithPath: folder), includingPropertiesForKeys: nil,
+                                                 options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+                var seen = 0
+                for case let url as URL in walker {
+                    seen += 1
+                    if seen > 500_000 { break }     // a safety limit; before, big folders were cut off at 5,000 files
+                    if VideoLibraryStore.extensions.contains(url.pathExtension.lowercased()) { found.append(url) }
+                }
             }
-        }
-        for p in library where fm.fileExists(atPath: p) { found.append(URL(fileURLWithPath: p)) }
-        var unique = Set<String>()
-        files = found.filter { unique.insert($0.path).inserted }
-        for u in files where meta[u.path] == nil {
-            var m = VideoMeta()
-            m.added = (try? u.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
-            meta[u.path] = m
+            for p in library where fm.fileExists(atPath: p) { found.append(URL(fileURLWithPath: p)) }
+            var unique = Set<String>()
+            let files = found.filter { unique.insert($0.path).inserted }
+            var fresh: [String: VideoMeta] = [:]
+            for u in files where !known.contains(u.path) {
+                var m = VideoMeta()
+                m.added = (try? u.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
+                fresh[u.path] = m
+            }
+            DispatchQueue.main.async {
+                let store = VideoLibraryStore.shared
+                guard generation == store.scanGeneration else { return }    // a newer look is on its way
+                store.files = files
+                if !fresh.isEmpty {
+                    var all = store.meta
+                    for (path, m) in fresh where all[path] == nil { all[path] = m }
+                    store.meta = all
+                }
+                store.scanning = false
+            }
         }
     }
 
@@ -186,25 +232,62 @@ final class VideoLibraryStore: ObservableObject {
     }
 
     /// Adds the videos that are in a folder (and the folders inside it) right now, as ordinary library files.
-    /// Unlike a watched folder, videos that appear in it later are not added. Returns how many new videos were added.
-    @discardableResult
-    func addFolderOnce(_ url: URL) -> Int {
-        let fm = FileManager.default
-        guard let walker = fm.enumerator(at: url, includingPropertiesForKeys: nil,
-                                         options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return 0 }
-        var known = Set(library)
-        var added = 0
-        var seen = 0
-        for case let file as URL in walker {
-            seen += 1
-            if seen > 50_000 { break }
-            guard Self.extensions.contains(file.pathExtension.lowercased()), known.insert(file.path).inserted else { continue }
-            library.append(file.path)
-            added += 1
+    /// Unlike a watched folder, videos that appear in it later are not added. The folder is looked through in
+    /// the background; `done` gets how many new videos were added.
+    func addFolderOnce(_ url: URL, done: @escaping (Int) -> Void = { _ in }) {
+        scanning = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            var paths: [String] = []
+            if let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil,
+                                                           options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
+                var seen = 0
+                for case let file as URL in walker {
+                    seen += 1
+                    if seen > 500_000 { break }
+                    if VideoLibraryStore.extensions.contains(file.pathExtension.lowercased()) { paths.append(file.path) }
+                }
+            }
+            DispatchQueue.main.async {
+                let store = VideoLibraryStore.shared
+                var known = Set(store.library)
+                var list = store.library
+                var added = 0
+                for p in paths where known.insert(p).inserted {
+                    list.append(p)
+                    added += 1
+                }
+                store.library = list
+                store.saveLists()
+                store.rescan()
+                done(added)
+            }
         }
-        saveLists()
-        rescan()
-        return added
+    }
+
+    /// Videos and folders dropped on a window: files are added, folders are added with everything in them.
+    /// `done` gets a short message saying what happened.
+    func addDropped(_ urls: [URL], done: @escaping (String) -> Void) {
+        let fm = FileManager.default
+        var files: [URL] = []
+        var folders: [URL] = []
+        for u in urls {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue { folders.append(u) }
+            else if Self.extensions.contains(u.pathExtension.lowercased()) { files.append(u) }
+        }
+        if files.isEmpty && folders.isEmpty { done("There were no videos in what was dropped."); return }
+        if !files.isEmpty { addFiles(files) }
+        if folders.isEmpty { done("Added \(files.count) video\(files.count == 1 ? "" : "s")."); return }
+        var total = files.count
+        var left = folders.count
+        for f in folders {
+            addFolderOnce(f) { n in
+                total += n
+                left -= 1
+                if left == 0 { done(total == 0 ? "No new videos were found." : "Added \(total) video\(total == 1 ? "" : "s").") }
+            }
+        }
     }
 
     func removeFolder(_ path: String) {
@@ -237,23 +320,40 @@ final class VideoLibraryStore: ObservableObject {
 
     /// A small picture from the video and its length. The picture is made in the background, but the shared lists
     /// (thumbnails and lengths) are only touched on the main thread, because many rows ask at the same time.
+    /// The pictures are also saved in Library/Caches/Mizzle Video Thumbnails, so they are only made once.
     @MainActor
     func info(for url: URL) async -> (Data?, Double) {
-        if let cached = thumbData[url.path], let known = meta[url.path]?.duration, known > 0 { return (cached, known) }
+        let known = meta[url.path]?.duration ?? 0
+        if known > 0, let cached = thumbData[url.path] { return (cached, known) }
+        if known > 0, noThumb.contains(url.path) { return (nil, known) }
         let result = await Task.detached(priority: .utility) { () -> (Data?, Double) in
+            let fm = FileManager.default
+            let folder = VideoLibraryStore.thumbFolder
+            let key = VideoLibraryStore.thumbKey(for: url)
+            let saved = folder.appendingPathComponent(key + ".jpg")
+            let none = folder.appendingPathComponent(key + ".none")
+            // Already made before: no need to open the video at all.
+            if known > 0 {
+                if let data = try? Data(contentsOf: saved), !data.isEmpty { return (data, known) }
+                if fm.fileExists(atPath: none.path) { return (nil, known) }
+            }
             let asset = AVURLAsset(url: url)
             let loaded = try? await asset.load(.duration)
             let seconds = loaded.map { CMTimeGetSeconds($0) } ?? 0
-            let duration = seconds.isFinite ? seconds : 0
+            let duration = seconds.isFinite && seconds > 0 ? seconds : known
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 320, height: 180)
             let at = CMTime(seconds: duration > 10 ? min(duration * 0.1, 60) : 1, preferredTimescale: 600)
-            guard let cg = try? generator.copyCGImage(at: at, actualTime: nil) else { return (nil, duration) }
-            let data = NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.7])
+            var data: Data?
+            if let cg = try? generator.copyCGImage(at: at, actualTime: nil) {
+                data = NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.7])
+            }
+            try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            if let data { try? data.write(to: saved, options: .atomic) } else { try? Data().write(to: none) }
             return (data, duration)
         }.value
-        if let data = result.0 { thumbData[url.path] = data }
+        if let data = result.0 { thumbData[url.path] = data } else { noThumb.insert(url.path) }
         if result.1 > 0, (meta[url.path]?.duration ?? 0) == 0 { update(url.path) { $0.duration = result.1 } }
         return result
     }
@@ -280,6 +380,10 @@ final class VLCBackend: NSObject {
     private var level = 100
     private var savedLevel = 100
     private(set) var muted = false
+    /// Volume boost in percent (100 = normal). VLC goes up to 200%.
+    var boostPercent = 100 { didSet { if !muted { applyVolume(level) } } }
+    /// Even out loud and quiet parts (VLC's volume normaliser). Used from the next video that opens.
+    static var levelling = false
 
     func setVolume(_ percent: Int) {
         level = min(100, max(0, percent))
@@ -332,8 +436,12 @@ final class VLCBackend: NSObject {
         player.delegate = self
     }
 
-    private func applyVolume(_ v: Int) { player.audio?.volume = Int32(v) }
-    func load(_ url: URL) { player.media = VLCMedia(url: url) }
+    private func applyVolume(_ v: Int) { player.audio?.volume = Int32(min(200, v * boostPercent / 100)) }
+    func load(_ url: URL) {
+        let media: VLCMedia? = VLCMedia(url: url)
+        if VLCBackend.levelling { media?.addOption(":audio-filter=normvol") }
+        player.media = media
+    }
     func play() { player.play() }
     func pause() { if player.isPlaying { player.pause() } }
     func stop() { player.stop() }
@@ -456,7 +564,7 @@ final class VideoQueue: ObservableObject {
     @Published var speed = 1.0
     @Published var loopA: Double?
     @Published var loopB: Double?
-    @Published var currentTime = 0.0
+    @Published var currentTime = 0.0 { didSet { if autoSkipIntro { checkIntroAutoSkip() } } }
     @Published var duration = 0.0
     @Published var subtitle = ""
     @Published var externalSubtitleName: String?
@@ -468,6 +576,7 @@ final class VideoQueue: ObservableObject {
     @Published var sleepEnd: Date?
     @Published var sleepAfterVideo = false
     @Published var onTop = false
+    @Published var miniMode = false        // the player is shrunk to a small floating window
     @Published var resumedAt: Double?
     @Published var isPlaying = false
     @Published var message: String?
@@ -495,6 +604,23 @@ final class VideoQueue: ObservableObject {
     @Published var autoPlayNext: Bool = UserDefaults.standard.object(forKey: "videoAutoNext") as? Bool ?? true { didSet { UserDefaults.standard.set(autoPlayNext, forKey: "videoAutoNext"); if !autoPlayNext { cancelCountdown() } } }
     @Published var nextCountdown: Int?
     @Published var nextName = ""
+    // Sound: volume boost (percent) and evening out loud and quiet parts. Both are remembered.
+    @Published var boost: Int = UserDefaults.standard.object(forKey: "videoBoost") as? Int ?? 100 {
+        didSet { UserDefaults.standard.set(boost, forKey: "videoBoost"); applySound(); say(boost == 100 ? "Volume boost off" : "Volume boost \(boost)%") }
+    }
+    @Published var levelling: Bool = UserDefaults.standard.bool(forKey: "videoLevelling") {
+        didSet {
+            UserDefaults.standard.set(levelling, forKey: "videoLevelling")
+            applySound()
+            say(levelling ? (usingVLC ? "Evening out the sound from the next video" : "Evening out the sound") : "Sound as recorded")
+        }
+    }
+    // Intros: each show can remember where its intro starts and ends, so it can be skipped.
+    @Published var autoSkipIntro: Bool = UserDefaults.standard.bool(forKey: "videoAutoSkipIntro") {
+        didSet { UserDefaults.standard.set(autoSkipIntro, forKey: "videoAutoSkipIntro") }
+    }
+    @Published private(set) var introRevision = 0
+    private var skippedIntroFor: String?
     private var countdownTimer: Timer?
     private var pictureTask: Task<Void, Never>?
 
@@ -639,6 +765,80 @@ final class VideoQueue: ObservableObject {
         }
         if let t = countdownTimer { RunLoop.main.add(t, forMode: .common) }      // keep running while a menu is open or a list is scrolling
         return true
+    }
+
+    // MARK: sound
+
+    /// Passes the sound settings to whichever engine is playing.
+    func applySound() {
+        VideoAudioBoost.gain = Float(boost) / 100
+        VideoAudioBoost.level = levelling
+        VLCBackend.levelling = levelling
+        vlc.boostPercent = boost
+    }
+
+    // MARK: intros
+
+    private static let introsKey = "videoIntros"
+
+    /// The show the playing video belongs to (its series folder), or nil when nothing is playing.
+    var currentShow: String? { current.map { VideoSeries.folder(for: $0).path } }
+
+    /// Where this show's intro starts and ends, if it has been set.
+    var currentIntro: (start: Double, end: Double)? {
+        _ = introRevision
+        guard let show = currentShow,
+              let pair = UserDefaults.standard.dictionary(forKey: Self.introsKey)?[show] as? [Double],
+              pair.count == 2, pair[1] > pair[0] else { return nil }
+        return (pair[0], pair[1])
+    }
+
+    /// True while the picture is inside this show's intro (and not in its last half second).
+    var inIntro: Bool {
+        guard let intro = currentIntro else { return false }
+        return currentTime >= intro.start && currentTime < intro.end - 0.5
+    }
+
+    private func saveIntro(_ start: Double, _ end: Double) {
+        guard let show = currentShow else { return }
+        var all = UserDefaults.standard.dictionary(forKey: Self.introsKey) ?? [:]
+        all[show] = [start, end]
+        UserDefaults.standard.set(all, forKey: Self.introsKey)
+        introRevision += 1
+    }
+
+    func setIntroStart() {
+        let end = currentIntro.map { $0.end > currentTime ? $0.end : currentTime + 60 } ?? currentTime + 60
+        saveIntro(currentTime, end)
+        say("Intro starts at \(Self.clock(currentTime)). Now play to its end and choose Intro ends here.")
+    }
+
+    func setIntroEnd() {
+        let start = currentIntro.map { $0.start < currentTime ? $0.start : 0 } ?? 0
+        saveIntro(start, currentTime)
+        say("Intro saved for this show: \(Self.clock(start)) to \(Self.clock(currentTime))")
+    }
+
+    func clearIntro() {
+        guard let show = currentShow else { return }
+        var all = UserDefaults.standard.dictionary(forKey: Self.introsKey) ?? [:]
+        all[show] = nil
+        UserDefaults.standard.set(all, forKey: Self.introsKey)
+        introRevision += 1
+        say("Intro forgotten for this show")
+    }
+
+    func skipIntro() {
+        guard let intro = currentIntro, inIntro else { return }
+        seek(to: intro.end)
+        say("Skipped the intro")
+    }
+
+    /// With "Skip intros automatically" on, jumps past the intro once per video.
+    private func checkIntroAutoSkip() {
+        guard inIntro, let path = current?.path, skippedIntroFor != path else { return }
+        skippedIntroFor = path
+        skipIntro()
     }
 
     func cancelCountdown() {
@@ -820,6 +1020,41 @@ final class VideoQueue: ObservableObject {
         play(min(max(start, 0), urls.count - 1))
     }
 
+    /// Files and folders dropped on the player. Folders are looked through (in the background) for videos,
+    /// in natural order. With nothing playing they start at once; otherwise they join the end of the playlist.
+    func addDropped(_ urls: [URL]) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            var found: [URL] = []
+            for u in urls {
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
+                if isDir.boolValue {
+                    var inFolder: [URL] = []
+                    if let walker = fm.enumerator(at: u, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
+                        for case let f as URL in walker where VideoLibraryStore.extensions.contains(f.pathExtension.lowercased()) {
+                            inFolder.append(f)
+                            if inFolder.count >= 20_000 { break }
+                        }
+                    }
+                    found += inFolder.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+                } else if VideoLibraryStore.extensions.contains(u.pathExtension.lowercased()) {
+                    found.append(u)
+                }
+            }
+            DispatchQueue.main.async {
+                let q = VideoQueue.shared
+                guard !found.isEmpty else { q.say("There were no videos in what was dropped"); return }
+                if q.items.isEmpty {
+                    q.set(found)
+                } else {
+                    q.add(found)
+                    q.say("Added \(found.count) to the playlist")
+                }
+            }
+        }
+    }
+
     func add(_ urls: [URL]) {
         let fresh = urls.filter { !items.contains($0) }
         items.append(contentsOf: fresh)
@@ -829,6 +1064,8 @@ final class VideoQueue: ObservableObject {
     func play(_ i: Int, resume: Bool = true) {
         guard items.indices.contains(i) else { return }
         cancelCountdown()
+        skippedIntroFor = nil
+        applySound()
         rotation = 0
         flipH = false
         flipV = false
@@ -848,6 +1085,7 @@ final class VideoQueue: ObservableObject {
         }
         endVLC()
         let item = AVPlayerItem(url: url)
+        VideoAudioBoost.attach(to: item)       // volume boost and evening out the sound
         player.replaceCurrentItem(with: item)
         applyPicture()
         loopA = nil
@@ -1454,6 +1692,9 @@ struct VideoQueueView: View {
     @State private var showPicture = false
     @State private var showChapters = false
     @State private var showSync = false
+    @State private var hoverX: CGFloat?            // where the pointer is over the seek bar
+    @State private var seekWidth: CGFloat = 1
+    @ObservedObject private var preview = VideoScrubPreview.shared
 
     private static let subColors: [Color] = [.white, .yellow, .cyan, .green]
     private static let subColorNames = ["White", "Yellow", "Cyan", "Green"]
@@ -1499,15 +1740,61 @@ struct VideoQueueView: View {
         return hooks.notes().filter { $0.path == path }.sorted { $0.time < $1.time }
     }
 
+    private var currentURL: URL? {
+        queue.index.flatMap { queue.items.indices.contains($0) ? queue.items[$0] : nil }
+    }
+
+    /// The moment under the pointer on the seek bar.
+    private func hoverTime(_ x: CGFloat) -> Double {
+        guard queue.duration > 0, seekWidth > 0 else { return 0 }
+        return Double(min(max(x / seekWidth, 0), 1)) * queue.duration
+    }
+
     private var seekBar: some View {
         HStack(spacing: 8) {
             Text(VideoQueue.clock(queue.currentTime)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             Slider(value: Binding(get: { min(queue.currentTime, max(queue.duration, 1)) },
                                   set: { queue.seek(to: $0) }),
                    in: 0...max(queue.duration, 1))
+                .background(GeometryReader { g in
+                    Color.clear
+                        .onAppear { seekWidth = g.size.width }
+                        .onChange(of: g.size.width) { w in seekWidth = w }
+                })
+                // Point at the bar to see a small picture of that moment (and its time) above it.
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let point):
+                        hoverX = point.x
+                        preview.request(url: queue.usingVLC ? nil : currentURL, seconds: hoverTime(point.x))
+                    case .ended:
+                        hoverX = nil
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    if let x = hoverX, queue.duration > 0 {
+                        let half: CGFloat = 70
+                        let centre = min(max(x, half), max(half, seekWidth - half))
+                        VStack(spacing: 3) {
+                            if !queue.usingVLC, let image = preview.image {
+                                Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                                    .frame(width: 128, height: 72).clipped().cornerRadius(4)
+                            }
+                            Text(VideoQueue.clock(hoverTime(x))).font(.caption.monospacedDigit())
+                        }
+                        .padding(5)
+                        .frame(width: half * 2)
+                        .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 7))
+                        .foregroundColor(.white)
+                        .alignmentGuide(.top) { d in d[.bottom] + 6 }
+                        .alignmentGuide(.leading) { d in d.width / 2 - centre }
+                        .allowsHitTesting(false)
+                    }
+                }
             Text(VideoQueue.clock(queue.duration)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 10)
+        .zIndex(1)
     }
 
     private var transport: some View {
@@ -1529,6 +1816,10 @@ struct VideoQueueView: View {
             Text(queue.index.map { queue.items.indices.contains($0) ? queue.items[$0].deletingPathExtension().lastPathComponent : "" } ?? "")
                 .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
             Spacer()
+            Button { VideoQueueWindow.shared.setMini(true) } label: { Image(systemName: "pip.enter") }
+                .help("Mini player: a small video window that stays on top (\u{21E7}\u{2318}M)")
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(queue.items.isEmpty)
             Toggle(isOn: Binding(get: { queue.onTop }, set: { VideoQueueWindow.shared.setOnTop($0) })) {
                 Image(systemName: "pin")
             }.toggleStyle(.button).help("Keep this window on top")
@@ -1594,6 +1885,30 @@ struct VideoQueueView: View {
                 Button("After this video") { queue.sleepEnd = nil; queue.sleepAfterVideo = true; queue.say("Pausing after this video") }
                 Button("Off") { queue.setSleep(minutes: nil) }
             }.fixedSize()
+            Menu(queue.boost != 100 || queue.levelling ? "Sound \u{2713}" : "Sound") {
+                Section("Volume boost") {
+                    ForEach([100, 150, 200, 300], id: \.self) { b in
+                        Button((queue.boost == b ? "\u{2713} " : "") + (b == 100 ? "Normal" : "\(b)%")) { queue.boost = b }
+                    }
+                }
+                Toggle("Even out loud and quiet parts", isOn: $queue.levelling)
+            }
+            .fixedSize()
+            .help("Make quiet videos louder, and keep loud adverts and explosions from jumping out. Other video formats (VLC) go up to 200%.")
+            Menu(queue.currentIntro != nil ? "Intro \u{2713}" : "Intro") {
+                if let intro = queue.currentIntro {
+                    Text("This show's intro: \(VideoQueue.clock(intro.start)) to \(VideoQueue.clock(intro.end))")
+                }
+                Button("Intro starts here (\(VideoQueue.clock(queue.currentTime)))") { queue.setIntroStart() }
+                Button("Intro ends here (\(VideoQueue.clock(queue.currentTime)))") { queue.setIntroEnd() }
+                Button("Forget this show's intro") { queue.clearIntro() }
+                    .disabled(queue.currentIntro == nil)
+                Divider()
+                Toggle("Skip intros automatically", isOn: $queue.autoSkipIntro)
+            }
+            .fixedSize()
+            .disabled(queue.currentShow == nil)
+            .help("Mark where this show's intro starts and ends once; then a Skip intro button appears in every episode.")
             Menu("Screenshot") {
                 Button("Save to a folder") { queue.saveScreenshotToFolder() }
                 Button("Choose the folder…") { queue.saveScreenshotToFolder(chooseFolder: true) }
@@ -1844,6 +2159,17 @@ struct VideoQueueView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.black.opacity(0.85))
                     }
+                    if queue.inIntro && !queue.autoSkipIntro {
+                        HStack {
+                            Spacer()
+                            Button("Skip intro") { queue.skipIntro() }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
+                                .help("Jump to the end of this show's intro (I)")
+                        }
+                        .padding(.trailing, 24)
+                        .padding(.bottom, 24)
+                    }
                     if !queue.subtitle.isEmpty {
                         Text(queue.subtitle)
                             .font(.system(size: CGFloat(subSize), weight: .semibold))
@@ -1893,13 +2219,21 @@ struct VideoQueueView: View {
                         Spacer()
                     }
                     .allowsHitTesting(queue.resumedAt != nil || queue.problem != nil || queue.nextCountdown != nil)
+                    if queue.miniMode { VideoMiniControls() }
                 }
-                seekBar
-                transport
-                tools
+                if !queue.miniMode {
+                    seekBar
+                    transport
+                    tools
+                }
             }
         }
-        .frame(minWidth: 560, minHeight: 440)
+        .frame(minWidth: queue.miniMode ? 200 : 560, minHeight: queue.miniMode ? 112 : 440)
+        // Drop video files or folders on the player to add them to the playlist.
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            VideoDrop.urls(from: providers) { urls in queue.addDropped(urls) }
+            return true
+        }
     }
 }
 
@@ -2059,7 +2393,50 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
 
     func setOnTop(_ on: Bool) {
         VideoQueue.shared.onTop = on
-        window?.level = on ? .floating : .normal
+        if !VideoQueue.shared.miniMode { window?.level = on ? .floating : .normal }
+    }
+
+    private var fullFrame: NSRect?
+
+    /// The mini player: the same window, shrunk to a small 16:9 picture with no title bar or controls, floating
+    /// above other windows on every desktop. Pointing at it shows play controls and a button to go back.
+    /// Its size and place are remembered.
+    func setMini(_ on: Bool) {
+        guard let w = window else { return }
+        let q = VideoQueue.shared
+        guard q.miniMode != on else { return }
+        if on, w.styleMask.contains(.fullScreen) {
+            w.toggleFullScreen(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.setMini(true) }
+            return
+        }
+        q.miniMode = on
+        let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        if on {
+            fullFrame = w.frame
+            w.styleMask.insert(.fullSizeContentView)
+            w.titleVisibility = .hidden
+            w.titlebarAppearsTransparent = true
+            for b in buttons { w.standardWindowButton(b)?.isHidden = true }
+            w.level = .floating
+            w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            w.contentAspectRatio = NSSize(width: 16, height: 9)
+            var frame = UserDefaults.standard.string(forKey: "videoMiniFrame").map { NSRectFromString($0) } ?? .zero
+            if frame.width < 200, let area = (w.screen ?? NSScreen.main)?.visibleFrame {
+                frame = NSRect(x: area.maxX - 420, y: area.minY + 20, width: 400, height: 225)
+            }
+            w.setFrame(frame, display: true, animate: true)
+        } else {
+            UserDefaults.standard.set(NSStringFromRect(w.frame), forKey: "videoMiniFrame")
+            w.contentResizeIncrements = NSSize(width: 1, height: 1)     // lets the window be any shape again
+            w.styleMask.remove(.fullSizeContentView)
+            w.titleVisibility = .visible
+            w.titlebarAppearsTransparent = false
+            for b in buttons { w.standardWindowButton(b)?.isHidden = false }
+            w.level = q.onTop ? .floating : .normal
+            w.collectionBehavior = [.fullScreenPrimary]
+            if let f = fullFrame { w.setFrame(f, display: true, animate: true) }
+        }
     }
 
     private func installKeys() {
@@ -2070,6 +2447,9 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
             if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty { return event }
             let q = VideoQueue.shared
             switch event.keyCode {
+            case 53:
+                guard q.miniMode else { return event }
+                self.setMini(false)                     // Esc leaves the mini player
             case 49: q.togglePlayPause()
             case 123: q.skip(-10)
             case 124: q.skip(10)
@@ -2085,6 +2465,9 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
                 case "]": q.faster()
                 case "s": q.quickScreenshot()
                 case "b": q.addBookmark()
+                case "i":
+                    guard q.inIntro else { return event }
+                    q.skipIntro()
                 default: return event
                 }
             }
@@ -2093,6 +2476,7 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if VideoQueue.shared.miniMode { setMini(false) }        // so the full-size window is what's remembered
         if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
         VideoQueue.shared.onTop = false
         VideoQueue.shared.endSession()
@@ -2127,9 +2511,12 @@ final class VideoCoverCache: ObservableObject {
     @Published private(set) var version = 0
     private let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 300
+        c.countLimit = 1500
         return c
     }()
+    // The saved covers' small JPEG files, kept in memory once read, so a cover dropped from `cache` comes back
+    // at once instead of flashing while it is read from disk again.
+    private var jpegs: [String: Data] = [:]
     private var inFlight = Set<String>()
     private var without = Set<String>()
     private var custom: [String: String] = UserDefaults.standard.dictionary(forKey: "videoSeriesCovers") as? [String: String] ?? [:]
@@ -2148,32 +2535,107 @@ final class VideoCoverCache: ObservableObject {
     func cover(for series: VideoSeries) -> NSImage? {
         let key = series.id
         if let image = cache.object(forKey: key as NSString) { return image }
+        if let data = jpegs[key], let image = NSImage(data: data) {
+            cache.setObject(image, forKey: key as NSString)
+            return image
+        }
         if without.contains(key) || inFlight.contains(key) { return nil }
         inFlight.insert(key)
         let customPath = custom[key]
         let folder = series.folder
         let first = series.urls.first
         Task.detached {
-            let image = await VideoCoverCache.build(id: key, folder: folder, first: first, custom: customPath)
-            await MainActor.run { VideoCoverCache.shared.finish(key, image) }
+            let data = await VideoCoverCache.build(id: key, folder: folder, first: first, custom: customPath)
+            let image = data.flatMap { VideoCoverCache.decoded($0) }
+            await MainActor.run { VideoCoverCache.shared.finish(key, image, data) }
         }
         return nil
     }
 
-    private func finish(_ key: String, _ image: NSImage?) {
+    private func finish(_ key: String, _ image: NSImage?, _ data: Data?) {
         inFlight.remove(key)
+        if let data { jpegs[key] = data }
         if let image {
             cache.setObject(image, forKey: key as NSString)
-            version += 1
+            scheduleRedraw()
         } else {
             without.insert(key)
         }
     }
 
+    private var redrawScheduled = false
+    /// Redraws the covers at most five times a second, however many arrive.
+    private func scheduleRedraw() {
+        guard !redrawScheduled else { return }
+        redrawScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.redrawScheduled = false
+            self?.version += 1
+        }
+    }
+
+    /// Decodes a cover in the background, so scrolling doesn't have to.
+    private static func decoded(_ data: Data) -> NSImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else { return nil }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    // MARK: Getting every cover
+
+    @Published private(set) var fetchPercent: Int?
+    private var fetchTask: Task<Void, Never>?
+
+    /// Makes and saves the cover of every series or folder, a few at a time, so the whole wall shows its
+    /// pictures straight away. Covers already saved are only read. Progress shows above the wall.
+    func fetchAll(_ list: [VideoSeries]) {
+        guard fetchTask == nil, !list.isEmpty else { return }
+        let jobs = list.map { (id: $0.id, folder: $0.folder, first: $0.urls.first, custom: custom[$0.id]) }
+        fetchPercent = 0
+        fetchTask = Task.detached(priority: .utility) {
+            let total = jobs.count
+            var done = 0
+            for start in stride(from: 0, to: total, by: 4) {
+                if Task.isCancelled { break }
+                let batch = Array(jobs[start..<min(start + 4, total)])
+                let got = await withTaskGroup(of: (String, Data)?.self) { group -> [(String, Data)] in
+                    for job in batch {
+                        group.addTask {
+                            guard let data = await VideoCoverCache.build(id: job.id, folder: job.folder, first: job.first, custom: job.custom)
+                            else { return nil }
+                            return (job.id, data)
+                        }
+                    }
+                    var found: [(String, Data)] = []
+                    for await item in group { if let item { found.append(item) } }
+                    return found
+                }
+                done += batch.count
+                let p = min(99, done * 100 / total)
+                await MainActor.run {
+                    let covers = VideoCoverCache.shared
+                    for (id, data) in got { covers.jpegs[id] = data }
+                    if covers.fetchPercent != p { covers.fetchPercent = p }
+                }
+            }
+            await MainActor.run {
+                let covers = VideoCoverCache.shared
+                covers.fetchTask = nil
+                covers.fetchPercent = nil
+                covers.without.removeAll()
+                covers.version += 1
+            }
+        }
+    }
+
+    func stopFetching() { fetchTask?.cancel() }
+
     func setCover(_ id: String, to url: URL?) {
         if let url { custom[id] = url.path } else { custom[id] = nil }
         UserDefaults.standard.set(custom, forKey: "videoSeriesCovers")
         cache.removeObject(forKey: id as NSString)
+        jpegs[id] = nil
         without.remove(id)
         version += 1
     }
@@ -2182,6 +2644,7 @@ final class VideoCoverCache: ObservableObject {
     func clearSaved() {
         try? FileManager.default.removeItem(at: Self.coverFolder)
         cache.removeAllObjects()
+        jpegs.removeAll()
         without.removeAll()
         version += 1
     }
@@ -2203,7 +2666,8 @@ final class VideoCoverCache: ObservableObject {
         return nil
     }
 
-    private static func build(id: String, folder: URL, first: URL?, custom: String?) async -> NSImage? {
+    /// The cover as a small JPEG: the saved one if there is one, otherwise made now and saved.
+    private static func build(id: String, folder: URL, first: URL?, custom: String?) async -> Data? {
         guard let src = source(folder: folder, first: first, custom: custom) else { return nil }
         let attrs = try? FileManager.default.attributesOfItem(atPath: src.url.path)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
@@ -2211,7 +2675,7 @@ final class VideoCoverCache: ObservableObject {
         let text = "\(id)|\(src.url.path)|\(size)|\(Int(stamp))"
         let key = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
         let saved = coverFolder.appendingPathComponent(key + ".jpg")
-        if let image = NSImage(contentsOf: saved) { return image }
+        if let data = try? Data(contentsOf: saved), !data.isEmpty { return data }
         var base: NSImage?
         if src.isImage {
             base = NSImage(contentsOf: src.url)
@@ -2221,11 +2685,10 @@ final class VideoCoverCache: ObservableObject {
         }
         guard let base, let cover = portrait(base) else { return nil }
         try? FileManager.default.createDirectory(at: coverFolder, withIntermediateDirectories: true)
-        if let tiff = cover.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
-           let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82]) {
-            try? jpeg.write(to: saved, options: .atomic)
-        }
-        return cover
+        guard let tiff = cover.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+              let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82]) else { return nil }
+        try? jpeg.write(to: saved, options: .atomic)
+        return jpeg
     }
 
     /// A 2:3 poster-shaped picture; a wide frame is cropped to its middle.
@@ -2341,7 +2804,9 @@ struct VideoLibrarySheet: View {
     @AppStorage("videoLibraryView") private var viewMode = 0          // 0 list, 1 series wall
     @AppStorage("videoCoverSize") private var coverSize = 130.0
     @State private var openSeries: String?
-    @ObservedObject private var covers = VideoCoverCache.shared
+    // Not observed here: only the cover pictures and the cover buttons redraw when a cover arrives.
+    private let covers = VideoCoverCache.shared
+    @State private var memo = VideoViewMemo()
 
     enum Show: String, CaseIterable, Identifiable {
         case all = "All videos", unwatched = "Not watched yet", started = "Started", watched = "Watched"
@@ -2412,9 +2877,10 @@ struct VideoLibrarySheet: View {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let n = store.addFolderOnce(url)
-        note = n == 0 ? "No new videos were found in \"\(url.lastPathComponent)\"."
-                      : "Added \(n) video\(n == 1 ? "" : "s") from \"\(url.lastPathComponent)\"."
+        store.addFolderOnce(url) { n in
+            note = n == 0 ? "No new videos were found in \"\(url.lastPathComponent)\"."
+                          : "Added \(n) video\(n == 1 ? "" : "s") from \"\(url.lastPathComponent)\"."
+        }
     }
 
     private func addFolder() {
@@ -2427,7 +2893,13 @@ struct VideoLibrarySheet: View {
         store.addFolder(url)
     }
 
+    /// The sorted, filtered list is kept until the videos, their details or the choices above change,
+    /// instead of being worked out again on every redraw.
     private var visible: [URL] {
+        memo.get("visible", key: "\(store.filesRevision)|\(store.metaRevision)|\(query)|\(sort)|\(show)|\(favoritesOnly)") { computeVisible }
+    }
+
+    private var computeVisible: [URL] {
         var list = store.files
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         if !q.isEmpty { list = list.filter { $0.lastPathComponent.lowercased().contains(q) } }
@@ -2453,6 +2925,10 @@ struct VideoLibrarySheet: View {
     }
 
     private var continueWatching: [URL] {
+        memo.get("continue", key: "\(store.filesRevision)|\(store.metaRevision)") { computeContinueWatching }
+    }
+
+    private var computeContinueWatching: [URL] {
         store.files.filter { u in
             guard let m = store.meta[u.path] else { return false }
             return m.position > 5 && !m.watched
@@ -2481,6 +2957,10 @@ struct VideoLibrarySheet: View {
     // MARK: series wall
 
     private var seriesList: [VideoSeries] {
+        memo.get("series", key: "\(store.filesRevision)|\(store.metaRevision)|\(query)|\(sort)|\(show)|\(favoritesOnly)") { computeSeriesList }
+    }
+
+    private var computeSeriesList: [VideoSeries] {
         var order: [String] = []
         var buckets: [String: [URL]] = [:]
         for u in visible {
@@ -2528,23 +3008,7 @@ struct VideoLibrarySheet: View {
     }
 
     private func seriesCover(_ series: VideoSeries) -> some View {
-        _ = covers.version
-        let image = covers.cover(for: series)
-        return Color.clear
-            .aspectRatio(2.0 / 3.0, contentMode: .fit)
-            .overlay {
-                ZStack {
-                    LinearGradient(colors: [Color.gray.opacity(0.35), Color.gray.opacity(0.12)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    if let image {
-                        Image(nsImage: image).resizable().scaledToFill()
-                    } else {
-                        Image(systemName: "film").font(.system(size: 30)).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+        VideoSeriesCover(series: series)
     }
 
     private func seriesTile(_ series: VideoSeries) -> some View {
@@ -2597,9 +3061,7 @@ struct VideoLibrarySheet: View {
                     Image(systemName: "square.grid.3x3").foregroundStyle(.secondary)
                     Slider(value: $coverSize, in: 90...240).frame(width: 140).help("Cover size")
                     Image(systemName: "square.grid.2x2").foregroundStyle(.secondary)
-                    Button("Clear saved covers") { covers.clearSaved() }
-                        .controlSize(.small)
-                        .help("Covers are saved on this Mac, unencrypted, so the wall opens quickly. This deletes them; they are made again when needed. Pictures you chose yourself are kept.")
+                    VideoCoverButtons(series: { seriesList })
                 }
                 .padding(.horizontal, 6).padding(.vertical, 5)
                 Divider()
@@ -2671,11 +3133,13 @@ struct VideoLibrarySheet: View {
     }
 
     var body: some View {
+        // Playlist on the left, library on the right, so the blue Mizzle Video Player button
+        // ends up in the bottom right corner of the window (where Playlist is in the player).
         HStack(spacing: 0) {
-            libraryBody
-            Divider()
             VideoPlaylistPanel()
                 .frame(width: 320)
+            Divider()
+            libraryBody
         }
     }
 
@@ -2684,26 +3148,10 @@ struct VideoLibrarySheet: View {
     private var libraryBody: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Button("Mizzle Video Player") { VideoQueueWindow.shared.show() }
-                    .buttonStyle(.borderedProminent)          // blue, like Close
-                    .keyboardShortcut("1", modifiers: .command)
-                    .help("Bring up the video window (\u{2318}1)")
-                Spacer()
-                Text("Select Video To Play").font(.headline)
-                Spacer()
-                Button("Add files…", action: openFiles)
-                Button("Show playlists") { savedLists = VideoQueue.saved(); showPlaylists.toggle() }
-                    .help("Your saved video playlists")
-                    .popover(isPresented: $showPlaylists) { playlistsPopover }
-                Button("Add folder…", action: addFolderOnce)
-                    .help("Adds the videos that are in a folder now (including its sub-folders)")
-                Button("Watch a folder…", action: addFolder)
-                    .help("Adds a folder and keeps adding new videos that appear in it")
-                Button("Close", action: onClose).keyboardShortcut(.defaultAction)
-            }
-            Text("Plays ordinary video files straight from your Mac. Nothing is copied or changed. Your place in each video, favourites, ratings, bookmarks and notes are remembered on this Mac.")
-                .font(.footnote).foregroundStyle(.secondary)
-            HStack {
+                if store.scanning {
+                    ProgressView().progressViewStyle(.circular).controlSize(.small)
+                    Text("Looking for videos\u{2026}").font(.footnote).foregroundStyle(.secondary).fixedSize()
+                }
                 TextField("Search", text: $query).textFieldStyle(.roundedBorder)
                 Picker("View", selection: $viewMode) {
                     Image(systemName: "list.bullet").tag(0)
@@ -2784,10 +3232,36 @@ struct VideoLibrarySheet: View {
                 }
             }
             }
+            // The buttons sit along the bottom, with the blue Mizzle Video Player button at the far right.
+            Text("Plays ordinary video files straight from your Mac. Nothing is copied or changed. Your place in each video, favourites, ratings, bookmarks and notes are remembered on this Mac.")
+                .font(.footnote).foregroundStyle(.secondary)
+            HStack {
+                Text("Select Video To Play").font(.headline)
+                Spacer()
+                Button("Add files…", action: openFiles)
+                Button("Show playlists") { savedLists = VideoQueue.saved(); showPlaylists.toggle() }
+                    .help("Your saved video playlists")
+                    .popover(isPresented: $showPlaylists) { playlistsPopover }
+                Button("Add folder…", action: addFolderOnce)
+                    .help("Adds the videos that are in a folder now (including its sub-folders)")
+                Button("Watch a folder…", action: addFolder)
+                    .help("Adds a folder and keeps adding new videos that appear in it")
+                Button("Close", action: onClose)
+                    .keyboardShortcut(.defaultAction)
+                Button("Mizzle Video Player") { VideoQueueWindow.shared.show() }
+                    .buttonStyle(.borderedProminent)          // blue, at the far right
+                    .keyboardShortcut("1", modifiers: .command)
+                    .help("Bring up the video window (\u{2318}1)")
+            }
         }
         .padding(16)
         .frame(minWidth: 800, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
         .onAppear { store.rescan() }
+        // Drop video files or folders anywhere on the library to add them.
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            VideoDrop.urls(from: providers) { urls in store.addDropped(urls) { note = $0 } }
+            return true
+        }
         .confirmationDialog("Clear the library?", isPresented: $confirmClearLibrary) {
             Button("Clear library", role: .destructive) { store.clearLibrary() }
         } message: {
@@ -2842,4 +3316,468 @@ final class VideoLibraryWindow: NSObject, NSWindowDelegate {
         window?.contentView = nil
         window = nil
     }
+}
+
+
+// MARK: - Helpers added in 1.1
+
+/// Keeps the filtered and sorted copies of the library until the library actually changes,
+/// instead of working them out again on every redraw.
+final class VideoViewMemo {
+    private var keys: [String: String] = [:]
+    private var values: [String: Any] = [:]
+    func get<T>(_ name: String, key: String, _ make: () -> T) -> T {
+        if keys[name] == key, let value = values[name] as? T { return value }
+        let value = make()
+        keys[name] = key
+        values[name] = value
+        return value
+    }
+}
+
+/// Reads the file addresses out of something dropped on a window.
+enum VideoDrop {
+    static func urls(from providers: [NSItemProvider], done: @escaping ([URL]) -> Void) {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
+        for provider in providers where provider.canLoadObject(ofClass: URL.self) {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                if let url {
+                    lock.lock()
+                    urls.append(url)
+                    lock.unlock()
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { done(urls) }
+    }
+}
+
+/// One series' cover on the wall. It watches the cover store itself, so a cover arriving redraws only
+/// the covers on screen, not the whole window.
+struct VideoSeriesCover: View {
+    let series: VideoSeries
+    @ObservedObject private var covers = VideoCoverCache.shared
+
+    var body: some View {
+        let image = covers.cover(for: series)
+        return Color.clear
+            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .overlay {
+                ZStack {
+                    LinearGradient(colors: [Color.gray.opacity(0.35), Color.gray.opacity(0.12)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                    if let image {
+                        Image(nsImage: image).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "film").font(.system(size: 30)).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            // A thin edge instead of a drop shadow: shadows on many covers make scrolling slow.
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+    }
+}
+
+/// "Get all covers" (with its progress) and "Clear saved covers" above the wall.
+struct VideoCoverButtons: View {
+    let series: () -> [VideoSeries]
+    @ObservedObject private var covers = VideoCoverCache.shared
+
+    var body: some View {
+        if let p = covers.fetchPercent {
+            ProgressView(value: Double(p), total: 100).progressViewStyle(.linear).frame(width: 90)
+            Text("Getting covers \(p)%").font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+            Button("Stop") { covers.stopFetching() }
+                .controlSize(.small)
+                .help("Stops after the covers it is making now. Covers already made are kept.")
+        } else {
+            Button("Get all covers") { covers.fetchAll(series()) }
+                .controlSize(.small)
+                .help("Makes and saves the cover of every series and folder, so the whole wall shows its pictures straight away.")
+        }
+        Button("Clear saved covers") { covers.clearSaved() }
+            .controlSize(.small)
+            .disabled(covers.fetchPercent != nil)
+            .help("Covers are saved on this Mac, unencrypted, so the wall opens quickly. This deletes them; they are made again when needed. Pictures you chose yourself are kept.")
+    }
+}
+
+/// The About and Help window: what Mizzle Video does, and every shortcut.
+/// Opened from Mizzle Video > About, or Help > Mizzle Video Help and Shortcuts (⌘?).
+final class VideoAboutWindow {
+    static let shared = VideoAboutWindow()
+    private var window: NSWindow?
+
+    func show(tab: Int) {
+        UserDefaults.standard.set(tab, forKey: "videoAboutTab")
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                             backing: .buffered, defer: false)
+            w.title = "About Mizzle Video"
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: VideoAboutView())
+            w.center()
+            w.setFrameAutosaveName("MizzleVideoAbout")
+            window = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+struct VideoAboutView: View {
+    @AppStorage("videoAboutTab") private var tab = 0
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "unknown"
+        let build = info?["CFBundleVersion"] as? String
+        return build.map { "\(short) (\($0))" } ?? short
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Page", selection: $tab) {
+                Text("About").tag(0)
+                Text("Shortcuts").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 260)
+            .padding(.top, 12)
+            Divider().padding(.top, 10)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if tab == 0 { about } else { shortcuts }
+                }
+                .padding(22)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(minWidth: 480, minHeight: 480)
+    }
+
+    private var about: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 16) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Mizzle Video").font(.title.weight(.semibold))
+                    Text("Version \(version)").foregroundStyle(.secondary)
+                    Text("A video library and player for files on your Mac. No streaming, no accounts.").font(.callout)
+                }
+            }
+            section("Library", [
+                "A Videos window with a list or a wall of series covers, Continue watching, favourites, ratings and watched folders.",
+                "Remembers where you stopped in every video. Clear empties Continue watching; Clear library\u{2026} empties the list (your video files are never deleted).",
+                "Folders are looked through in the background, so big folders don't freeze the window.",
+                "Get all covers saves every series cover on this Mac, so the wall shows straight away. List pictures are saved too.",
+                "Drop video files or folders on the Videos window or the player to add them.",
+            ])
+            section("Player", [
+                "Plays MP4 and MOV with macOS itself, and MKV, AVI, WebM, WMV, FLV and more with the bundled VLC engine.",
+                "Audio and subtitle tracks, subtitle files, size, colour and timing; picture controls; chapters; A\u{2013}B loop; speed.",
+                "Bookmarks at any moment, screenshots saved to a folder, a sleep timer, and auto-play of the next video.",
+                "Skip intro: mark a show's intro once (Intro menu) and a Skip intro button appears in every episode, or have it skipped automatically.",
+                "Sound: volume boost up to 300% (200% for VLC formats), and evening out loud and quiet parts.",
+                "Point at the seek bar to see a picture of that moment and its time (pictures for MP4 and MOV).",
+                "Mini player: a small video window that floats above everything, with play controls when you point at it.",
+                "The blue Playlist button (\u{2318}L) opens the Videos window; Mizzle Video Player (\u{2318}1) brings the player back.",
+            ])
+            section("Menu bar", [
+                "Click the icon to show or hide the player; right-click it for play, pause, next, previous, mute, the library and Quit.",
+                "Video keeps playing after the window is closed.",
+            ])
+            section("Your files", [
+                "Nothing is copied or changed. Your places, favourites and ratings are kept on this Mac; bookmarks in Library/Application Support/Mizzle Video; pictures in Library/Caches.",
+            ])
+            VStack(alignment: .leading, spacing: 6) {
+                Link("Mizzle Video on GitHub", destination: URL(string: "https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleVideo")!)
+                Text("Released under the GNU General Public License v3.0. Includes VLCKit by VideoLAN (LGPL 2.1 or later). This software comes with no warranty.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func section(_ title: String, _ lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline)
+            ForEach(lines, id: \.self) { line in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("\u{2022}").foregroundStyle(.secondary)
+                    Text(line).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var shortcuts: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            keys("In the player", [
+                ("Space", "Play or pause"),
+                ("\u{2190} / \u{2192}", "Back or forward 10 seconds"),
+                ("\u{2191} / \u{2193}", "Volume up or down"),
+                ("F", "Full screen"),
+                ("M", "Mute or unmute"),
+                ("N / P", "Next or previous video"),
+                ("[ / ]", "Slower or faster"),
+                (", / .", "Back or forward one frame (pauses)"),
+                ("S", "Screenshot"),
+                ("B", "Bookmark this moment"),
+                ("I", "Skip the intro (once it is set for the show)"),
+                ("\u{21E7}\u{2318}M", "Mini player"),
+                ("Esc", "Leave the mini player"),
+                ("\u{2318}L", "Open the Videos window (playlist and library)"),
+            ])
+            keys("In the Videos window", [
+                ("\u{2318}1", "Bring up the player"),
+                ("Return", "Close the Videos window"),
+            ])
+            keys("In Mizzle Video", [
+                ("\u{2325}\u{2318}V", "Show or hide the player"),
+                ("\u{2325}\u{2318}L", "Show the video library"),
+                ("\u{2318}?", "This help"),
+                ("\u{2318}M", "Minimise the window"),
+                ("\u{2318}H", "Hide Mizzle Video"),
+                ("\u{2325}\u{2318}H", "Hide other apps"),
+                ("\u{2318}Q", "Quit"),
+            ])
+            keys("With the mouse", [
+                ("Click a cover", "Open a series to see its episodes"),
+                ("Double-click", "Play a series, from where you left off"),
+                ("Right-click", "More choices for videos and series"),
+                ("Drag in", "Drop video files or folders on either window to add them"),
+                ("Menu bar icon", "Click to show or hide; right-click for controls"),
+            ])
+        }
+    }
+
+    private func keys(_ title: String, _ rows: [(String, String)]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline)
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(row.0)
+                        .font(.system(.callout, design: .rounded).weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.secondary.opacity(0.15)))
+                        .frame(width: 150, alignment: .leading)
+                    Text(row.1).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}
+
+
+/// Volume boost and evening out loud and quiet parts for videos macOS plays itself. A small audio "tap" sits in
+/// the sound path: it raises the level, follows how loud the sound is to even it out, and softly limits peaks so
+/// boosted sound doesn't crackle. The settings are read live, so changes are heard straight away.
+enum VideoAudioBoost {
+    static var gain: Float = 1          // 1 = normal, 3 = 300%
+    static var level = false            // even out loud and quiet parts
+    private static var isFloat = true   // the tap only changes 32-bit float sound (what AVPlayer gives it)
+    private static var envelope: Float = 0.1
+    private static var smoothGain: Float = 1
+
+    /// Adds the tap to a video's sound once its sound track is known.
+    static func attach(to item: AVPlayerItem) {
+        Task {
+            guard let track = try? await item.asset.loadTracks(withMediaType: .audio).first,
+                  let mix = makeMix(track: track) else { return }
+            await MainActor.run { item.audioMix = mix }
+        }
+    }
+
+    private static func makeMix(track: AVAssetTrack) -> AVAudioMix? {
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: nil,
+            init: nil,
+            finalize: nil,
+            prepare: { _, _, format in
+                let f = format.pointee
+                VideoAudioBoost.isFloat = (f.mFormatFlags & kAudioFormatFlagIsFloat) != 0 && f.mBitsPerChannel == 32
+            },
+            unprepare: nil,
+            process: { tap, frames, _, bufferList, framesOut, flagsOut in
+                VideoAudioBoost.process(tap, frames, bufferList, framesOut, flagsOut)
+            })
+        var tap: MTAudioProcessingTap?
+        guard MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap) == noErr,
+              let tap else { return nil }
+        let params = AVMutableAudioMixInputParameters(track: track)
+        params.audioTapProcessor = tap
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = [params]
+        return mix
+    }
+
+    private static func process(_ tap: MTAudioProcessingTap, _ frames: CMItemCount,
+                                _ bufferList: UnsafeMutablePointer<AudioBufferList>,
+                                _ framesOut: UnsafeMutablePointer<CMItemCount>,
+                                _ flagsOut: UnsafeMutablePointer<MTAudioProcessingTapFlags>) {
+        guard MTAudioProcessingTapGetSourceAudio(tap, frames, bufferList, flagsOut, nil, framesOut) == noErr else { return }
+        let boost = gain
+        let even = level
+        guard isFloat, boost != 1 || even || smoothGain != 1 else { return }
+        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+        var target = boost
+        if even {
+            // How loud is this moment? Follow it quickly when it gets louder, slowly when it gets quieter.
+            var sum: Float = 0
+            var count = 0
+            for buffer in buffers {
+                guard let data = buffer.mData else { continue }
+                let n = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
+                let samples = data.assumingMemoryBound(to: Float.self)
+                for i in 0..<n { sum += samples[i] * samples[i] }
+                count += n
+            }
+            if count > 0 {
+                let rms = (sum / Float(count)).squareRoot()
+                envelope += (rms - envelope) * (rms > envelope ? 0.3 : 0.02)
+                if envelope > 0.0005 { target *= min(4, max(0.25, 0.1 / envelope)) }   // aim for about -20 dB
+            }
+        }
+        smoothGain += (target - smoothGain) * 0.2          // glide, so changes don't click
+        let g = smoothGain
+        for buffer in buffers {
+            guard let data = buffer.mData else { continue }
+            let n = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
+            let samples = data.assumingMemoryBound(to: Float.self)
+            for i in 0..<n {
+                let s = samples[i] * g
+                let a = abs(s)
+                // Soft limit above 0.8, so boosted peaks round off instead of crackling.
+                samples[i] = a <= 0.8 ? s : (s < 0 ? -1 : 1) * (0.8 + 0.2 * tanhf((a - 0.8) / 0.2))
+            }
+        }
+    }
+}
+
+
+/// Small pictures for the seek bar preview. Pictures are made one at a time, the latest asked-for moment
+/// first, rounded to 5 seconds and kept for the playing video. MP4 and MOV only (macOS makes them).
+final class VideoScrubPreview: ObservableObject {
+    static let shared = VideoScrubPreview()
+    @Published private(set) var image: NSImage?
+    private var generator: AVAssetImageGenerator?
+    private var assetURL: URL?
+    private var cache: [Int: NSImage] = [:]
+    private var pending: Int?
+    private var busy = false
+
+    func request(url: URL?, seconds: Double) {
+        guard let url else {
+            if image != nil { image = nil }
+            return
+        }
+        if url != assetURL {
+            assetURL = url
+            cache = [:]
+            image = nil
+            let g = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            g.appliesPreferredTrackTransform = true
+            g.maximumSize = CGSize(width: 256, height: 144)
+            g.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
+            g.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+            generator = g
+        }
+        let bucket = max(0, Int(seconds / 5))
+        if let hit = cache[bucket] {
+            image = hit
+            pending = nil
+            return
+        }
+        pending = bucket
+        pump()
+    }
+
+    private func pump() {
+        guard !busy, let bucket = pending, let g = generator, let url = assetURL else { return }
+        pending = nil
+        busy = true
+        let time = CMTime(seconds: Double(bucket) * 5 + 2.5, preferredTimescale: 600)
+        g.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, cg, _, _, _ in
+            let picture = cg.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+            DispatchQueue.main.async {
+                let preview = VideoScrubPreview.shared
+                preview.busy = false
+                if let picture, preview.assetURL == url {
+                    if preview.cache.count > 400 { preview.cache.removeAll() }
+                    preview.cache[bucket] = picture
+                    if preview.pending == nil { preview.image = picture }
+                }
+                preview.pump()
+            }
+        }
+    }
+}
+
+/// The controls over the mini player, shown while the pointer is over it: back to the full player,
+/// play or pause, and 10 seconds back or forward, with a thin progress line along the bottom.
+struct VideoMiniControls: View {
+    @ObservedObject private var queue = VideoQueue.shared
+    @State private var hovering = false
+
+    var body: some View {
+        ZStack {
+            // Fills the mini player: notices the pointer, and drags the window when you drag the picture.
+            VideoWindowDragArea()
+            if hovering {
+                LinearGradient(colors: [Color.black.opacity(0.55), Color.clear, Color.black.opacity(0.55)],
+                               startPoint: .top, endPoint: .bottom)
+                    .allowsHitTesting(false)
+                VStack {
+                    HStack {
+                        Button { VideoQueueWindow.shared.setMini(false) } label: {
+                            Image(systemName: "pip.exit").font(.system(size: 14, weight: .semibold))
+                                .padding(6).background(Circle().fill(Color.black.opacity(0.5)))
+                        }
+                        .help("Back to the full player (Esc or \u{21E7}\u{2318}M)")
+                        .keyboardShortcut("m", modifiers: [.command, .shift])
+                        Spacer()
+                    }
+                    Spacer()
+                    HStack(spacing: 22) {
+                        Button { queue.skip(-10) } label: { Image(systemName: "gobackward.10").font(.system(size: 18)) }
+                        Button { queue.togglePlayPause() } label: {
+                            Image(systemName: queue.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 26))
+                        }
+                        Button { queue.skip(10) } label: { Image(systemName: "goforward.10").font(.system(size: 18)) }
+                    }
+                    Spacer()
+                    GeometryReader { g in
+                        let part = queue.duration > 0 ? min(1, queue.currentTime / queue.duration) : 0
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.3))
+                            Capsule().fill(Color.white).frame(width: g.size.width * part)
+                        }
+                    }
+                    .frame(height: 3)
+                }
+                .padding(8)
+                .buttonStyle(.plain)
+                .foregroundColor(.white)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onHover { inside in withAnimation(.easeInOut(duration: 0.15)) { hovering = inside } }
+    }
+}
+
+/// A see-through area that moves its window when dragged (the mini player has no title bar).
+struct VideoWindowDragArea: NSViewRepresentable {
+    final class DragView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    }
+    func makeNSView(context: Context) -> NSView { DragView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
