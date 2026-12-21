@@ -1,7 +1,13 @@
-## Mizzle Video 1.1.2
+## Mizzle Video 1.2
 
 A video library and player for files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
+
+### Screenshots
+
+| Player | Player with tools | Videos window |
+| --- | --- | --- |
+| ![The player with the tools hidden](screenshots/mizzle-player.png) | ![The player with the tools showing](screenshots/mizzle-tools.png) | ![The Videos window](screenshots/mizzle-library.png) |
 
 ### Library
 
@@ -9,7 +15,8 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
   and **watched folders**.
 - Remembers where you stopped in every video. **Clear** empties Continue watching, and
   **Clear library…** empties the list (your video files are never deleted).
-- A **playlist** for playing videos one after another, on the left of the Videos window.
+- A **playlist** for playing videos one after another, on the left of the Videos window. **Hide playlist** /
+  **Show playlist** at the bottom tucks it away or brings it back.
 - Built for big collections: the list and the wall stay quick, list pictures are saved once, and
   **Get all covers** saves every series cover so the whole wall shows straight away.
 - Folders are looked through in the background (no freezing), with no limit on folder size.
@@ -20,6 +27,8 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 
 - Plays MP4 and MOV with macOS itself, and **MKV, AVI, WebM, WMV, FLV and more** with the bundled
   VLC engine (VLCKit).
+- **Fast engine** for MP4 and MOV on Macs with Apple silicon (macOS 14.2 or later): the picture keeps up as
+  you drag the seek bar and lands on the exact frame, and speed changes don't pause the video.
 - Audio and subtitle tracks, subtitle files, size, colour and timing; picture controls; chapters;
   A–B loop; speed; a sleep timer; auto-play of the next video.
 - **Bookmarks** at any moment, and **screenshots** of the current frame saved to a folder.
@@ -44,6 +53,7 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 | S / B | Screenshot / bookmark this moment |
 | , / . | Back or forward one frame |
 | I | Skip the intro |
+| T | Show or hide the tools (Speed to Bookmarks) |
 | ⇧⌘M | Mini player (Esc to leave it) |
 | ⌘? | Help and shortcuts |
 
@@ -59,6 +69,15 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 On first launch, Mizzle Video copies your library, favourites, ratings and resume points from Mizzle.
 Bookmarks are now kept in `~/Library/Application Support/Mizzle Video/`. Videos stored inside the
 Mizzle vault still play in Mizzle itself.
+
+### What's new in 1.2
+
+- Fast engine for MP4 and MOV, adapted from [FFWD](https://github.com/Mstormer/FFWD) (turn it off in the Speed menu)
+- Smoother dragging on the seek bar, and quick skips with the arrow keys add up
+- Sound delay now works for MP4 and MOV with the fast engine
+- Hide or show the row of tools under the player (T), and the playlist in the Videos window
+- The seek bar preview sits over the video instead of covering the bar
+- Builds with only the Command Line Tools for macOS 27
 
 ### What's new in 1.1.1
 
@@ -92,7 +111,7 @@ Requires macOS and the Xcode Command Line Tools (`xcode-select --install`).
 ./build.sh
 ```
 
-The script compiles `Video.swift` and `main.swift`, assembles `Mizzle Video.app`, signs it ad-hoc
+The script compiles the `.swift` files, assembles `Mizzle Video.app`, signs it ad-hoc
 and zips it for sharing (add `--no-open` to stop it opening the app afterwards).
 
 **VLCKit (optional, for MKV, AVI, WebM and more):** download VLCKit for macOS from VideoLAN and put
@@ -108,6 +127,22 @@ GNU Lesser General Public License v2.1 or later. Its licence is in
 https://code.videolan.org/videolan/VLCKit. It sits inside the app as a separate framework
 (`Mizzle Video.app/Contents/Frameworks/VLCKit.framework`) and can be replaced with your own build.
 Mizzle Video is not affiliated with VideoLAN.
+
+## FFWD
+
+The fast engine and parts of the playback code are adapted from [FFWD](https://github.com/Mstormer/FFWD), copyright © 2026
+Mstormer, licensed under the GNU General Public License v3 or any later version. They were changed for Mizzle Video in
+December 2026; each file says how.
+
+- `FFWDEngine.swift`: the video engine itself.
+- `FastPlayer.swift`: how it is connected to Mizzle, with FFWD's hand-over between dragging and playing.
+- `Scrub.swift`, and `startNow` and `prepareTracks` in `Video.swift`: dragging, starting and subtitle lists with AVPlayer.
+
+The fast engine plays MP4 and MOV on Macs with Apple silicon and macOS 14.2 or later. Files with built-in subtitles, turned
+phone videos, Dolby Vision, files on network drives, and videos with changed colours use the standard macOS player, as do
+Intel Macs and older macOS versions. It can be turned off in the **Speed** menu.
+
+Mizzle Video is not affiliated with FFWD.
 
 ## Licence
 

@@ -20,8 +20,8 @@ cd "$(dirname "$0")"
 APP_NAME="Mizzle Video"
 EXEC_NAME="MizzleVideo"
 BUNDLE_ID="com.example.MizzleVideo"
-SOURCES=(main.swift Video.swift)
-VERSION="1.1.2"
+SOURCES=(main.swift Video.swift Scrub.swift FastPlayer.swift FFWDEngine.swift)
+VERSION="1.2"
 MIN_MACOS="13.0"
 
 for f in "${SOURCES[@]}"; do
@@ -86,8 +86,7 @@ if [ -n "$VLC_FW" ]; then
 else
     echo "VLCKit not found: building without mkv/avi/webm support (see the notes at the top of this script)."
 fi
-echo "Cleaning old build..."
-rm -rf "$APP_NAME.app" "$APP_NAME.zip" .build_tmp
+rm -rf .build_tmp
 mkdir -p .build_tmp
 
 for arch in "${ARCHS[@]}"; do
@@ -96,6 +95,10 @@ for arch in "${ARCHS[@]}"; do
         ${EXTRA[@]+"${EXTRA[@]}"} \
         "${SOURCES[@]}" -o ".build_tmp/$EXEC_NAME-$arch"
 done
+
+# Only now that everything compiled: a failed build leaves the last working app in place.
+echo "Replacing the old build..."
+rm -rf "$APP_NAME.app" "$APP_NAME.zip"
 
 echo "Creating the app..."
 mkdir -p "$APP_NAME.app/Contents/MacOS" "$APP_NAME.app/Contents/Resources"
@@ -144,7 +147,7 @@ cat > "$APP_NAME.app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
 $ICON_PLIST
     <key>LSMinimumSystemVersion</key>
     <string>$MIN_MACOS</string>
@@ -169,4 +172,18 @@ echo "Done."
 echo "  App: $(pwd)/$APP_NAME.app"
 echo "  Zip: $(pwd)/$APP_NAME.zip  (send this to other people)"
 if [ -n "$VLC_FW" ]; then echo "  Other video formats: ON (VLCKit included)"; else echo "  Other video formats: off (no VLCKit found)"; fi
-if [ "${1:-}" != "--no-open" ]; then open "$APP_NAME.app"; fi
+if [ "${1:-}" != "--no-open" ]; then
+    # A copy that is still running would only be brought to the front, so quit it first (asking nicely, so it
+    # saves your place in the video; after 5 seconds it is stopped).
+    if pgrep -x "$EXEC_NAME" >/dev/null; then
+        echo "Quitting the copy of $APP_NAME that is running..."
+        osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            pgrep -x "$EXEC_NAME" >/dev/null || break
+            sleep 0.5
+        done
+        pkill -x "$EXEC_NAME" || true
+        sleep 0.5
+    fi
+    open "$APP_NAME.app"
+fi

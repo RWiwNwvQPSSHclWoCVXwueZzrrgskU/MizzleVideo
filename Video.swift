@@ -26,6 +26,10 @@ import IOKit.pwr_mgt
 
 // MARK: - Video player (plain files): library, playlist, subtitles, bookmarks
 
+/// SwiftUI's `@State`, by another name. From the macOS 27 SDK on, writing `@State` uses a macro whose plugin comes only
+/// with Xcode, so it can't be built with the Command Line Tools alone. This name goes to the same `State` type directly.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 struct VideoMeta: Codable, Equatable {
     var position = 0.0
     var duration = 0.0
@@ -544,6 +548,19 @@ struct VLCHostView: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
+/// The video picture while the fast engine plays (black while a file is being opened).
+struct FastHostView: NSViewRepresentable {
+    let view: NSView?
+    func makeNSView(context: Context) -> NSView {
+        if let view { return view }
+        let blank = NSView(frame: .zero)
+        blank.wantsLayer = true
+        blank.layer?.backgroundColor = NSColor.black.cgColor
+        return blank
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
 /// One chapter of a video.
 struct VideoChapter: Identifiable {
     let id = UUID()
@@ -576,12 +593,26 @@ final class VideoQueue: ObservableObject {
     @Published var sleepEnd: Date?
     @Published var sleepAfterVideo = false
     @Published var onTop = false
+    /// The row of tools under the player (Speed to Bookmarks) is showing. Remembered.
+    @Published var showTools: Bool = UserDefaults.standard.object(forKey: "videoShowTools") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(showTools, forKey: "videoShowTools")
+            if !showTools { say(Self.toolsHiddenMessage) }
+        }
+    }
+    static let toolsHiddenMessage = "Tools hidden. Press T to show them"      // shown at the top left; other messages are centred
     @Published var miniMode = false        // the player is shrunk to a small floating window
     @Published var resumedAt: Double?
     @Published var isPlaying = false
     @Published var message: String?
     @Published var problem: String?
     @Published var usingVLC = false
+    /// The fast engine has this video (or is opening it). See FastPlayer.swift.
+    @Published private(set) var usingFast = false
+    @Published private(set) var fastView: NSView?
+    @Published var fastEngine: Bool = UserDefaults.standard.object(forKey: "videoFastEngine") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(fastEngine, forKey: "videoFastEngine"); fastEngineChanged() }
+    }
     // Picture controls. Colour and aspect are remembered; rotation and flip start fresh for every video.
     @Published var brightness: Double = UserDefaults.standard.double(forKey: "videoBrightness") { didSet { UserDefaults.standard.set(brightness, forKey: "videoBrightness"); applyPicture() } }
     @Published var contrast: Double = UserDefaults.standard.object(forKey: "videoContrast") as? Double ?? 1 { didSet { UserDefaults.standard.set(contrast, forKey: "videoContrast"); applyPicture() } }
@@ -597,7 +628,7 @@ final class VideoQueue: ObservableObject {
     @Published var panY = 0.0 { didSet { applyPicture() } }
     // Sync: seconds to shift subtitles / sound. They start at zero for every video.
     @Published var subtitleDelay = 0.0 { didSet { if usingVLC { vlc.setSubtitleDelay(subtitleDelay) } } }
-    @Published var audioDelay = 0.0 { didSet { if usingVLC { vlc.setAudioDelay(audioDelay) } } }
+    @Published var audioDelay = 0.0 { didSet { if usingVLC { vlc.setAudioDelay(audioDelay) } else { fast?.setAudioDelay(audioDelay) } } }
     @Published var chapters: [VideoChapter] = []
     private var vlcDelaysApplied = false
     // Auto-play next: after a video ends, the next one starts after a short countdown.
@@ -685,6 +716,12 @@ final class VideoQueue: ObservableObject {
             if direction > 0 { vlc.nextFrame() } else { seek(to: max(0, vlc.time - 0.042)) }
             return
         }
+        if usingFast {
+            pausePlayback()
+            fast?.step(direction)
+            fastChanged()
+            return
+        }
         pausePlayback()
         player.currentItem?.step(byCount: direction > 0 ? 1 : -1)
     }
@@ -696,6 +733,11 @@ final class VideoQueue: ObservableObject {
         if usingVLC {
             vlc.applyPicture(brightness: brightness, contrast: contrast, saturation: saturation, gamma: gamma, hue: hue,
                              rotation: rotation, flipH: flipH, flipV: flipV, zoom: zoom, panX: panX, panY: panY)
+            return
+        }
+        if usingFast {
+            // colour changes need AVPlayer's picture filters; the rest the fast engine does itself
+            if coloursAreNeutral { fast?.setPicture(fastPicture) } else { switchToStandard() }
             return
         }
         guard let item = player.currentItem else { return }
@@ -775,6 +817,7 @@ final class VideoQueue: ObservableObject {
         VideoAudioBoost.level = levelling
         VLCBackend.levelling = levelling
         vlc.boostPercent = boost
+        fast?.setVolume(player.volume * Float(boost) / 100, muted: player.isMuted)
     }
 
     // MARK: intros
@@ -854,6 +897,20 @@ final class VideoQueue: ObservableObject {
     }
 
     let player = AVPlayer()
+    /// Where the seek bar is being dragged to; nil when it isn't.
+    @Published private(set) var scrubTime: Double?
+    private lazy var seeker = ScrubSeeker(player: player)
+    private var scrubRun = 0
+    private var resumeAfterScrub = false
+    private var lastVLCScrub = 0.0
+    /// Where a seek still on its way will land, so quick presses of the arrow keys add up; nil when none is.
+    private var pendingSeek: Double?
+    private var seekRun = 0
+    private var fast: FastVideo?
+    private var fastRun = 0                         // goes up when the fast engine is left, so a file still opening is dropped
+    private var fastStart = 0.0                     // while opening: where to start, and whether to play
+    private var fastPlay = true
+    private var fastTimer: Timer?
     var ownsMediaKeys = false
     private var current: URL?
     private var history: [Int] = []
@@ -865,6 +922,7 @@ final class VideoQueue: ObservableObject {
     private var activity: NSObjectProtocol?
     private var audioGroup: AVMediaSelectionGroup?
     private var legibleGroup: AVMediaSelectionGroup?
+    private var legibleChoices: [AVMediaSelectionOption] = []      // what legibleOptions names, in the same order
     private var lastSave = 0.0
     private var remoteReady = false
     private var vlcTimer: Timer?
@@ -878,13 +936,13 @@ final class VideoQueue: ObservableObject {
             self.advance(auto: true)
         }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
-            guard let self, !self.usingVLC else { return }
+            guard let self, !self.usingVLC, !self.usingFast else { return }
             self.tick(t.seconds)
         }
         player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in
-                guard let self, !self.usingVLC else { return }
+                guard let self, !self.usingVLC, !self.usingFast else { return }
                 self.statusChanged(status)
             }
             .store(in: &cancellables)
@@ -963,6 +1021,7 @@ final class VideoQueue: ObservableObject {
     }
 
     private func statusChanged(_ status: AVPlayer.TimeControlStatus) {
+        guard scrubTime == nil else { return }      // held still while the seek bar is dragged; not a real pause
         setPlayingState(status == .playing)
     }
 
@@ -980,9 +1039,9 @@ final class VideoQueue: ObservableObject {
     }
 
     private func tick(_ t: Double) {
-        guard t.isFinite else { return }
+        guard t.isFinite, scrubTime == nil, pendingSeek == nil else { return }
         if abs(t - currentTime) >= 0.5 { currentTime = t }
-        if !usingVLC, let d = player.currentItem?.duration.seconds, d.isFinite, d > 0, abs(d - duration) > 0.5 { duration = d }
+        if !usingVLC, !usingFast, let d = player.currentItem?.duration.seconds, d.isFinite, d > 0, abs(d - duration) > 0.5 { duration = d }
         if let a = loopA, let b = loopB, b > a, t >= b { seek(to: a) }
         if externalOn {
             let d = subtitleDelay
@@ -1058,11 +1117,12 @@ final class VideoQueue: ObservableObject {
     func add(_ urls: [URL]) {
         let fresh = urls.filter { !items.contains($0) }
         items.append(contentsOf: fresh)
-        if player.currentItem == nil, !usingVLC, !fresh.isEmpty { play(items.count - fresh.count) }
+        if player.currentItem == nil, !usingVLC, !usingFast, !fresh.isEmpty { play(items.count - fresh.count) }
     }
 
     func play(_ i: Int, resume: Bool = true) {
         guard items.indices.contains(i) else { return }
+        cancelScrub()
         cancelCountdown()
         skippedIntroFor = nil
         applySound()
@@ -1073,6 +1133,7 @@ final class VideoQueue: ObservableObject {
         subtitleDelay = 0; audioDelay = 0
         chapters = []
         savePosition()
+        endFast()
         let url = items[i]
         index = i
         current = url
@@ -1084,10 +1145,6 @@ final class VideoQueue: ObservableObject {
             return
         }
         endVLC()
-        let item = AVPlayerItem(url: url)
-        VideoAudioBoost.attach(to: item)       // volume boost and evening out the sound
-        player.replaceCurrentItem(with: item)
-        applyPicture()
         loopA = nil
         loopB = nil
         subtitle = ""
@@ -1095,17 +1152,128 @@ final class VideoQueue: ObservableObject {
         lastSave = 0
         currentTime = 0
         duration = 0
-        prepareTracks(item)
         loadSidecarSubtitles(for: url)
-        applyTextStyle()
+        var start = 0.0
         if resume, let m = VideoLibraryStore.shared.meta[url.path], m.position > 5,
            m.duration == 0 || m.position < m.duration * 0.95 {
-            player.seek(to: CMTime(seconds: m.position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            start = m.position
             resumedAt = m.position
         }
-        player.play()
+        if fastWanted(url) { beginFast(url, at: start, play: true) } else { beginStandard(url, at: start, play: true) }
         VideoLibraryStore.shared.update(url.path) { $0.lastPlayed = Date() }
         updateNowPlaying()
+    }
+
+    /// Plays a file with AVPlayer.
+    private func beginStandard(_ url: URL, at start: Double, play: Bool) {
+        let item = AVPlayerItem(url: url)
+        VideoAudioBoost.attach(to: item)       // volume boost and evening out the sound
+        player.replaceCurrentItem(with: item)
+        applyPicture()
+        prepareTracks(item)
+        applyTextStyle()
+        if start > 0 {
+            player.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        if play { player.play() }
+    }
+
+    // MARK: the fast engine (FastPlayer.swift)
+
+    private var coloursAreNeutral: Bool { brightness == 0 && contrast == 1 && saturation == 1 && gamma == 1 && hue == 0 }
+
+    private var fastPicture: FastPicture {
+        FastPicture(rotation: rotation, flipH: flipH, flipV: flipV, zoom: zoom, panX: panX, panY: panY, shape: aspectMode)
+    }
+
+    private func fastWanted(_ url: URL) -> Bool { fastEngine && coloursAreNeutral && FastVideoPlayer.suits(url) }
+
+    private func beginFast(_ url: URL, at start: Double, play: Bool, audio: Int? = nil) {
+        endFast()
+        usingFast = true                                    // first, so AVPlayer letting go isn't taken for a pause
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        clearTracks()
+        fastStart = start
+        fastPlay = play
+        setPlayingState(play)
+        let run = fastRun
+        Task { @MainActor [weak self] in
+            let result = await FastVideoPlayer.open(url, audio: audio)
+            guard let self, self.fastRun == run, self.usingFast, self.current == url else { result?.close(); return }
+            guard let opened = result else {
+                // not a file for it (built-in subtitles, a turned phone video, an unusual format…)
+                let at = self.fastStart, go = self.fastPlay
+                self.endFast()
+                self.beginStandard(url, at: at, play: go)
+                return
+            }
+            self.fast = opened
+            self.fastView = opened.view
+            self.duration = opened.length
+            self.audioOptions = opened.audioNames
+            self.selectedAudio = opened.audioIndex
+            opened.onEnd = { [weak self] in
+                guard let self, self.usingFast else { return }
+                self.setPlayingState(false)
+                self.lastSave = self.position            // or the next tick would save the end as the place to resume
+                self.advance(auto: true)
+            }
+            opened.onFail = { [weak self] in self?.switchToStandard() }
+            opened.setRate(Float(self.speed))
+            opened.setVolume(self.player.volume * Float(self.boost) / 100, muted: self.player.isMuted)
+            if self.audioDelay != 0 { opened.setAudioDelay(self.audioDelay) }
+            opened.setPicture(self.fastPicture)
+            opened.start(at: self.fastStart, play: self.fastPlay)
+            self.loadChapters(AVURLAsset(url: url)) { [weak self] in self?.fastRun == run }
+            self.startFastTimer()
+            self.fastChanged()
+        }
+    }
+
+    private func startFastTimer() {
+        fastTimer?.invalidate()
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.fastChanged() }
+        RunLoop.main.add(t, forMode: .common)               // also while a menu is open
+        fastTimer = t
+    }
+
+    /// Brings the window up to date with the fast engine.
+    private func fastChanged() {
+        guard usingFast, let fast else { return }
+        setPlayingState(fast.isPlaying)
+        tick(fast.time)
+    }
+
+    private func endFast() {
+        guard usingFast else { return }
+        fastRun += 1
+        fastTimer?.invalidate()
+        fastTimer = nil
+        fast?.close()
+        fast = nil
+        fastView = nil
+        usingFast = false
+    }
+
+    /// The same video, from the same moment, with AVPlayer.
+    private func switchToStandard() {
+        guard usingFast, let url = current else { return }
+        let at = position, go = fast?.isPlaying ?? fastPlay
+        scrubTime = nil
+        endFast()
+        beginStandard(url, at: at, play: go)
+    }
+
+    private func fastEngineChanged() {
+        guard let url = current, !usingVLC else { return }
+        if usingFast, !fastEngine {
+            switchToStandard()
+        } else if !usingFast, fastWanted(url), player.currentItem != nil {
+            let at = position, go = player.timeControlStatus != .paused
+            cancelScrub()
+            beginFast(url, at: at, play: go)
+        }
     }
 
     func startOver() {
@@ -1115,15 +1283,45 @@ final class VideoQueue: ObservableObject {
 
     /// Where playback is, in seconds, whichever engine is playing.
     var position: Double {
-        usingVLC ? vlc.time : (player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0)
+        if usingFast { return fast?.time ?? fastStart }
+        return usingVLC ? vlc.time : (player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0)
     }
 
     func resumePlayback() {
-        if usingVLC { vlc.play() } else { player.play() }
+        if usingFast { playFast() } else if usingVLC { vlc.play() } else { startNow() }
+    }
+
+    private func playFast() {
+        if let fast {
+            if fast.isAtEnd { cancelCountdown() }           // it starts again from the beginning
+            fast.play()
+        } else {
+            fastPlay = true
+        }
+        setPlayingState(true)
+        updateNowPlaying()
+    }
+
+    private func pauseFast() {
+        if let fast { fast.pause() } else { fastPlay = false }
+        setPlayingState(false)
+        updateNowPlaying()
+    }
+
+    /// Starts straight away instead of waiting for AVPlayer to buffer ahead (the files are on this Mac), and from the
+    /// beginning when the video had finished. Adapted from FFWD's `AVPlayerPlayback.play(rate:)`, © 2026 Mstormer, GPL v3 or later.
+    private func startNow() {
+        guard let item = player.currentItem, item.status == .readyToPlay else { player.play(); return }
+        if pendingSeek == nil, item.duration.isNumeric, item.currentTime() >= item.duration - CMTime(value: 1, timescale: 10) {
+            cancelCountdown()
+            seek(to: 0)
+        }
+        player.playImmediately(atRate: Float(speed))
     }
 
     func pausePlayback() {
-        if usingVLC { vlc.pause() } else { player.pause() }
+        resumeAfterScrub = false
+        if usingFast { pauseFast() } else if usingVLC { vlc.pause() } else { player.pause() }
     }
 
     // MARK: other formats (VLCKit)
@@ -1279,8 +1477,10 @@ final class VideoQueue: ObservableObject {
     }
 
     func stop() {
+        cancelScrub()
         cancelCountdown()
         savePosition()
+        endFast()
         endVLC()
         problem = nil
         player.pause()
@@ -1302,7 +1502,7 @@ final class VideoQueue: ObservableObject {
     }
 
     private func savePosition() {
-        guard let url = current, player.currentItem != nil || usingVLC else { return }
+        guard let url = current, player.currentItem != nil || usingVLC || usingFast else { return }
         let t = position
         guard t.isFinite else { return }
         let total = duration
@@ -1318,10 +1518,14 @@ final class VideoQueue: ObservableObject {
     // MARK: transport
 
     func togglePlayPause() {
-        if usingVLC {
+        if usingFast {
+            if fast?.isPlaying ?? fastPlay { pauseFast() } else { playFast() }
+        } else if usingVLC {
             if vlc.isPlaying { vlc.pause() } else { vlc.play() }
+        } else if scrubTime != nil {
+            resumeAfterScrub.toggle()          // takes effect when the seek bar is let go
         } else if player.timeControlStatus == .paused {
-            player.play()
+            startNow()
         } else {
             player.pause()
         }
@@ -1333,11 +1537,107 @@ final class VideoQueue: ObservableObject {
             currentTime = max(0, seconds)
             return
         }
-        player.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        if usingFast {
+            if let fast { fast.seek(to: seconds) } else { fastStart = max(0, seconds) }
+            if scrubTime == nil { currentTime = position }
+            updateNowPlaying()
+            return
+        }
+        let target = max(0, seconds)
+        seekRun += 1
+        let run = seekRun
+        pendingSeek = target
+        seeker.seekExactly(to: target) { [weak self] in
+            guard let self, self.seekRun == run else { return }
+            self.pendingSeek = nil
+            self.tick(self.position)          // also when paused: the subtitle for this moment
+            self.updateNowPlaying()
+        }
+        if scrubTime == nil { currentTime = target }          // the seek bar moves at once
+    }
+
+    // Dragging the seek bar: the video is held still and shows the nearest picture it can get quickly, then goes to
+    // the exact moment when you let go. VLC videos keep playing and are moved about eight times a second at most.
+
+    func beginScrub() {
+        if usingVLC {
+            scrubTime = position
+            lastVLCScrub = 0
+            return
+        }
+        if usingFast {
+            scrubTime = position
+            return
+        }
+        guard player.currentItem != nil else { return }
+        scrubRun += 1
+        if scrubTime == nil {                       // otherwise the last drag is still landing: keep what it remembered
+            resumeAfterScrub = player.timeControlStatus != .paused
+            scrubTime = position
+            player.pause()
+        }
+    }
+
+    func scrub(to seconds: Double) {
+        guard scrubTime != nil else { seek(to: seconds); return }
+        scrubTime = seconds
+        if usingVLC {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastVLCScrub >= 0.12 { lastVLCScrub = now; vlc.seek(seconds) }
+            return
+        }
+        if usingFast {
+            if let fast { fast.scrub(to: seconds) } else { fastStart = max(0, seconds) }
+            return
+        }
+        seeker.scrub(to: seconds)
+    }
+
+    func endScrub() {
+        guard let wanted = scrubTime else { return }
+        if usingVLC {
+            scrubTime = nil
+            seek(to: wanted)
+            return
+        }
+        if usingFast {
+            scrubTime = nil
+            fast?.endScrub()
+            currentTime = position
+            updateNowPlaying()
+            return
+        }
+        scrubRun += 1
+        let run = scrubRun
+        // Let go at the very end while playing: leave a moment to play, so the video ends as usual.
+        let target = resumeAfterScrub && duration > 1 ? min(wanted, duration - 0.2) : wanted
+        seeker.seekExactly(to: target) { [weak self] in
+            guard let self, self.scrubRun == run, self.scrubTime != nil else { return }
+            self.scrubTime = nil
+            self.currentTime = target
+            if self.resumeAfterScrub {
+                self.resumeAfterScrub = false
+                self.startNow()
+            } else {
+                self.statusChanged(self.player.timeControlStatus)
+            }
+            self.tick(self.position)
+            self.updateNowPlaying()
+        }
+    }
+
+    private func cancelScrub() {
+        scrubRun += 1
+        scrubTime = nil
+        resumeAfterScrub = false
+        seekRun += 1
+        pendingSeek = nil
+        seeker.reset()
     }
 
     func skip(_ seconds: Double) {
-        seek(to: position + seconds)
+        let target = max(0, (pendingSeek ?? position) + seconds)
+        seek(to: duration > 0 ? min(target, duration) : target)
     }
 
     func changeVolume(_ delta: Float) {
@@ -1347,6 +1647,7 @@ final class VideoQueue: ObservableObject {
             return
         }
         player.volume = min(1, max(0, player.volume + delta))
+        applySound()
         say("Volume \(Int(player.volume * 100))%")
     }
 
@@ -1357,13 +1658,15 @@ final class VideoQueue: ObservableObject {
             return
         }
         player.isMuted.toggle()
+        applySound()
         say(player.isMuted ? "Muted" : "Sound on")
     }
 
     func setSpeed(_ value: Double) {
         speed = value
         player.defaultRate = Float(value)
-        if usingVLC { vlc.rate = Float(value) }
+        if usingFast { fast?.setRate(Float(value)); updateNowPlaying() }
+        else if usingVLC { vlc.rate = Float(value) }
         else if player.timeControlStatus != .paused { player.rate = Float(value) }
         say(String(format: "Speed %.2g×", value))
     }
@@ -1404,44 +1707,58 @@ final class VideoQueue: ObservableObject {
 
     // MARK: subtitles and audio
 
-    private func prepareTracks(_ item: AVPlayerItem) {
+    /// Forget the sound and subtitle tracks of the video before.
+    private func clearTracks() {
         itemCancellables.removeAll()
         audioOptions = []
         legibleOptions = []
         audioGroup = nil
         legibleGroup = nil
+        legibleChoices = []
         selectedAudio = 0
         selectedLegible = -1
+    }
+
+    private func loadChapters(_ asset: AVAsset, still: @escaping () -> Bool) {
+        Task { @MainActor in
+            guard let groups = try? await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: Locale.preferredLanguages),
+                  !groups.isEmpty else { return }
+            var list: [VideoChapter] = []
+            for (i, g) in groups.enumerated() {
+                var title = "Chapter \(i + 1)"
+                if let titleItem = g.items.first(where: { $0.commonKey == .commonKeyTitle }),
+                   let text = try? await titleItem.load(.stringValue), !text.isEmpty { title = text }
+                list.append(VideoChapter(title: title, time: g.timeRange.start.seconds))
+            }
+            if still() { self.chapters = list }
+        }
+    }
+
+    private func prepareTracks(_ item: AVPlayerItem) {
+        clearTracks()
         item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak item] status in
                 guard status == .readyToPlay, let self, let item else { return }
                 let asset = item.asset
                 Task { @MainActor in
-                    if let g = try? await asset.loadMediaSelectionGroup(for: .audible) {
+                    if let g = try? await asset.loadMediaSelectionGroup(for: .audible), self.player.currentItem === item {
                         self.audioGroup = g
                         self.audioOptions = g.options.map { $0.displayName }
                         if let sel = item.currentMediaSelection.selectedMediaOption(in: g), let i = g.options.firstIndex(of: sel) {
                             self.selectedAudio = i
                         }
                     }
-                    if let g = try? await asset.loadMediaSelectionGroup(for: .legible) {
+                    if let g = try? await asset.loadMediaSelectionGroup(for: .legible), self.player.currentItem === item {
                         self.legibleGroup = g
-                        self.legibleOptions = g.options.map { $0.displayName }
+                        // macOS adds a "Forced" copy of each subtitle track that usually shows nothing: leave those out,
+                        // unless there is nothing else. (Found in FFWD, © 2026 Mstormer, GPL v3 or later.)
+                        let full = g.options.filter { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) }
+                        self.legibleChoices = full.isEmpty ? g.options : full
+                        self.legibleOptions = self.legibleChoices.map { $0.displayName }
                     }
                 }
-                Task { @MainActor in
-                    guard let groups = try? await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: Locale.preferredLanguages),
-                          !groups.isEmpty else { return }
-                    var list: [VideoChapter] = []
-                    for (i, g) in groups.enumerated() {
-                        var title = "Chapter \(i + 1)"
-                        if let titleItem = g.items.first(where: { $0.commonKey == .commonKeyTitle }),
-                           let text = try? await titleItem.load(.stringValue), !text.isEmpty { title = text }
-                        list.append(VideoChapter(title: title, time: g.timeRange.start.seconds))
-                    }
-                    if self.player.currentItem === item { self.chapters = list }
-                }
+                self.loadChapters(asset) { [weak self] in self?.player.currentItem === item }
                 let d = item.duration.seconds
                 if d.isFinite, d > 0 { self.duration = d }
             }
@@ -1452,6 +1769,13 @@ final class VideoQueue: ObservableObject {
         if usingVLC {
             let ids = vlc.audioIndexes
             if ids.indices.contains(i) { vlc.setAudio(ids[i]); selectedAudio = i }
+            return
+        }
+        if usingFast {
+            // the engine takes its sound track when it opens a file: open it again from here
+            guard let url = current, let fast, audioOptions.indices.contains(i), i != selectedAudio else { return }
+            let at = position, go = fast.isPlaying
+            beginFast(url, at: at, play: go, audio: i)
             return
         }
         guard let g = audioGroup, g.options.indices.contains(i) else { return }
@@ -1469,8 +1793,8 @@ final class VideoQueue: ObservableObject {
             return
         }
         guard let g = legibleGroup else { return }
-        if g.options.indices.contains(i) {
-            player.currentItem?.select(g.options[i], in: g)
+        if legibleChoices.indices.contains(i) {
+            player.currentItem?.select(legibleChoices[i], in: g)
             selectedLegible = i
         } else {
             player.currentItem?.select(nil, in: g)
@@ -1547,9 +1871,9 @@ final class VideoQueue: ObservableObject {
             }
             return
         }
-        guard let item = player.currentItem, let url = current else { completion(nil, ""); return }
-        let asset = item.asset
-        let time = player.currentTime()
+        guard let url = current, let asset = player.currentItem?.asset ?? (usingFast ? AVURLAsset(url: url) : nil) else { completion(nil, ""); return }
+        // the fast engine names the start of the frame on screen: a hair later is safely inside it
+        let time = usingFast ? CMTime(seconds: position + 0.002, preferredTimescale: 90000) : player.currentTime()
         let name = url.deletingPathExtension().lastPathComponent + " " + Self.clock(time.seconds).replacingOccurrences(of: ":", with: "-") + ".png"
         DispatchQueue.global(qos: .userInitiated).async {
             let generator = AVAssetImageGenerator(asset: asset)
@@ -1658,7 +1982,7 @@ struct SavedPlaylistRow: View {
     let paths: [String]
     let onPlay: () -> Void
     let onDelete: () -> Void
-    @State private var hovering = false
+    @ViewState private var hovering = false
 
     var body: some View {
         let present = paths.filter { FileManager.default.fileExists(atPath: $0) }.count
@@ -1687,13 +2011,13 @@ struct VideoQueueView: View {
     @ObservedObject private var hooks = VideoHooks.shared
     @AppStorage("videoSubSize") private var subSize = 26
     @AppStorage("videoSubColor") private var subColor = 0
-    @State private var showPlaylistMenu = false
-    @State private var showBookmarks = false
-    @State private var showPicture = false
-    @State private var showChapters = false
-    @State private var showSync = false
-    @State private var hoverX: CGFloat?            // where the pointer is over the seek bar
-    @State private var seekWidth: CGFloat = 1
+    @ViewState private var showPlaylistMenu = false
+    @ViewState private var showBookmarks = false
+    @ViewState private var showPicture = false
+    @ViewState private var showChapters = false
+    @ViewState private var showSync = false
+    @ViewState private var hoverX: CGFloat?            // where the pointer is over the seek bar
+    @ViewState private var seekWidth: CGFloat = 1
     @ObservedObject private var preview = VideoScrubPreview.shared
 
     private static let subColors: [Color] = [.white, .yellow, .cyan, .green]
@@ -1752,10 +2076,11 @@ struct VideoQueueView: View {
 
     private var seekBar: some View {
         HStack(spacing: 8) {
-            Text(VideoQueue.clock(queue.currentTime)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            Slider(value: Binding(get: { min(queue.currentTime, max(queue.duration, 1)) },
-                                  set: { queue.seek(to: $0) }),
-                   in: 0...max(queue.duration, 1))
+            Text(VideoQueue.clock(queue.scrubTime ?? queue.currentTime)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            Slider(value: Binding(get: { min(queue.scrubTime ?? queue.currentTime, max(queue.duration, 1)) },
+                                  set: { queue.scrub(to: $0) }),
+                   in: 0...max(queue.duration, 1),
+                   onEditingChanged: { dragging in if dragging { queue.beginScrub() } else { queue.endScrub() } })
                 .background(GeometryReader { g in
                     Color.clear
                         .onAppear { seekWidth = g.size.width }
@@ -1771,7 +2096,9 @@ struct VideoQueueView: View {
                         hoverX = nil
                     }
                 }
-                .overlay(alignment: .topLeading) {
+                // Its bottom edge starts level with the bar's and is then lifted clear of the whole row, so it is always over
+                // the video and never over the bar, whatever its height (with or without a picture).
+                .overlay(alignment: .bottomLeading) {
                     if let x = hoverX, queue.duration > 0 {
                         let half: CGFloat = 70
                         let centre = min(max(x, half), max(half, seekWidth - half))
@@ -1786,8 +2113,8 @@ struct VideoQueueView: View {
                         .frame(width: half * 2)
                         .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 7))
                         .foregroundColor(.white)
-                        .alignmentGuide(.top) { d in d[.bottom] + 6 }
-                        .alignmentGuide(.leading) { d in d.width / 2 - centre }
+                        .fixedSize()
+                        .offset(x: centre - half, y: -40)
                         .allowsHitTesting(false)
                     }
                 }
@@ -1823,6 +2150,9 @@ struct VideoQueueView: View {
             Toggle(isOn: Binding(get: { queue.onTop }, set: { VideoQueueWindow.shared.setOnTop($0) })) {
                 Image(systemName: "pin")
             }.toggleStyle(.button).help("Keep this window on top")
+            Toggle(isOn: $queue.showTools) {
+                Image(systemName: "wrench.and.screwdriver")
+            }.toggleStyle(.button).help(queue.showTools ? "Hide the tools, Speed to Bookmarks (T)" : "Show the tools, Speed to Bookmarks (T)")
             Button {
                 VideoLibraryWindow.shared.showLibrary()
             } label: {
@@ -1842,6 +2172,13 @@ struct VideoQueueView: View {
             Menu("Speed \(String(format: "%.2g", queue.speed))×") {
                 ForEach(VideoQueue.speeds, id: \.self) { s in
                     Button(String(format: "%.2g×", s)) { queue.setSpeed(s) }
+                }
+                if FastVideoPlayer.supported {
+                    Divider()
+                    Toggle("Fast engine for MP4 and MOV", isOn: $queue.fastEngine)
+                    if queue.index != nil {
+                        Text(queue.usingFast ? "This video uses the fast engine" : "This video uses the standard player")
+                    }
                 }
             }.fixedSize()
             Menu("Audio & subtitles") {
@@ -1915,10 +2252,8 @@ struct VideoQueueView: View {
             }.fixedSize()
             Button { queue.stepFrame(-1) } label: { Image(systemName: "backward.frame") }
                 .help("Back one frame (,). The video pauses.")
-                .keyboardShortcut(",", modifiers: [])
             Button { queue.stepFrame(1) } label: { Image(systemName: "forward.frame") }
                 .help("Forward one frame (.). The video pauses.")
-                .keyboardShortcut(".", modifiers: [])
             Button { showChapters.toggle() } label: { Label("Chapters", systemImage: "list.bullet") }
                 .disabled(queue.chapters.isEmpty)
                 .help(queue.chapters.isEmpty ? "This video has no chapters" : "Jump to a chapter")
@@ -2029,9 +2364,9 @@ struct VideoQueueView: View {
             Text("A plus number shows the subtitles later; a minus number shows them earlier. This works for subtitle files you load, and for subtitles inside videos played with VLC. Subtitles built into mp4 or mov files cannot be shifted.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
-            delayRow("Sound", $queue.audioDelay, enabled: queue.usingVLC)
-            Text(queue.usingVLC ? "A plus number plays the sound later; a minus number plays it earlier."
-                                : "Sound delay works for videos played with VLC (mkv, avi, webm and similar). It is not available for mp4 and mov.")
+            delayRow("Sound", $queue.audioDelay, enabled: queue.usingVLC || queue.usingFast)
+            Text(queue.usingVLC || queue.usingFast ? "A plus number plays the sound later; a minus number plays it earlier."
+                                : "Sound delay works for videos played with VLC (mkv, avi, webm and similar). For mp4 and mov it needs the fast engine (in the Speed menu).")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text("Both start at zero again for each video.").font(.caption).foregroundStyle(.secondary)
         }
@@ -2149,7 +2484,9 @@ struct VideoQueueView: View {
         HStack(spacing: 0) {
             VStack(spacing: 6) {
                 ZStack(alignment: .bottom) {
-                    if queue.usingVLC { VLCHostView() } else { PlainPlayerView(player: queue.player, fill: queue.aspectMode == 1) }
+                    if queue.usingVLC { VLCHostView() }
+                    else if queue.usingFast { FastHostView(view: queue.fastView).id(queue.fastView.map { ObjectIdentifier($0) }) }
+                    else { PlainPlayerView(player: queue.player, fill: queue.aspectMode == 1) }
                     if queue.items.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "film").font(.system(size: 40)).foregroundStyle(.secondary)
@@ -2196,7 +2533,8 @@ struct VideoQueueView: View {
                         if let m = queue.message {
                             Text(m).font(.callout).padding(.horizontal, 12).padding(.vertical, 6)
                                 .background(.black.opacity(0.7), in: Capsule()).foregroundColor(.white)
-                                .padding(.top, 12)
+                                .padding(.top, 12).padding(.horizontal, 12)
+                                .frame(maxWidth: .infinity, alignment: m == VideoQueue.toolsHiddenMessage ? .leading : .center)
                         }
                         if let n = queue.nextCountdown {
                             HStack(spacing: 8) {
@@ -2223,8 +2561,8 @@ struct VideoQueueView: View {
                 }
                 if !queue.miniMode {
                     seekBar
-                    transport
-                    tools
+                    transport.padding(.bottom, queue.showTools ? 0 : 8)
+                    if queue.showTools { tools }
                 }
             }
         }
@@ -2244,7 +2582,7 @@ extension Notification.Name {
 /// The video playlist, shown on the right of the Videos window (it used to sit beside the playing video).
 struct VideoPlaylistPanel: View {
     @ObservedObject private var queue = VideoQueue.shared
-    @State private var showPlaylistMenu = false
+    @ViewState private var showPlaylistMenu = false
 
     private func askName() -> String? {
         let alert = NSAlert()
@@ -2465,6 +2803,11 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
                 case "]": q.faster()
                 case "s": q.quickScreenshot()
                 case "b": q.addBookmark()
+                case "t":
+                    guard !q.miniMode else { return event }        // the mini player has no tools to hide
+                    q.showTools.toggle()
+                case ",": q.stepFrame(-1)              // here, not on the buttons, so they work with the tools hidden
+                case ".": q.stepFrame(1)
                 case "i":
                     guard q.inIntro else { return event }
                     q.skipIntro()
@@ -2715,8 +3058,8 @@ struct VideoLibraryRow: View {
     let onRate: (Int) -> Void
     let onToggleWatched: () -> Void
     let onRemove: (() -> Void)?
-    @State private var image: NSImage?
-    @State private var length = 0.0
+    @ViewState private var image: NSImage?
+    @ViewState private var length = 0.0
 
     var body: some View {
         HStack(spacing: 10) {
@@ -2792,21 +3135,20 @@ struct VideoLibrarySheet: View {
     }
 
     @ObservedObject private var store = VideoLibraryStore.shared
-    @State private var confirmClearLibrary = false
+    @ViewState private var confirmClearLibrary = false
     @ObservedObject private var hooks = VideoHooks.shared
-    @State private var query = ""
-    @State private var sort: Sort = .name
-    @State private var favoritesOnly = false
-    @State private var show: Show = .all
-    @State private var note: String?
-    @State private var showPlaylists = false
-    @State private var savedLists: [String: [String]] = [:]
+    @ViewState private var query = ""
+    @ViewState private var sort: Sort = .name
+    @ViewState private var favoritesOnly = false
+    @ViewState private var show: Show = .all
+    @ViewState private var note: String?
+    @AppStorage("videoShowPlaylistPanel") private var showPlaylist = true      // the playlist on the left
     @AppStorage("videoLibraryView") private var viewMode = 0          // 0 list, 1 series wall
     @AppStorage("videoCoverSize") private var coverSize = 130.0
-    @State private var openSeries: String?
+    @ViewState private var openSeries: String?
     // Not observed here: only the cover pictures and the cover buttons redraw when a cover arrives.
     private let covers = VideoCoverCache.shared
-    @State private var memo = VideoViewMemo()
+    @ViewState private var memo = VideoViewMemo()
 
     enum Show: String, CaseIterable, Identifiable {
         case all = "All videos", unwatched = "Not watched yet", started = "Started", watched = "Watched"
@@ -2837,36 +3179,6 @@ struct VideoLibrarySheet: View {
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         store.addFiles(panel.urls)
         play(panel.urls, start: 0)
-    }
-
-    private var playlistsPopover: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Saved playlists").font(.headline)
-            if savedLists.isEmpty {
-                Text("No saved playlists yet. In Mizzle Video, line up some videos, then choose Playlists \u{25B8} Save this playlist\u{2026}.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .frame(width: 320, alignment: .leading)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(savedLists.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { name in
-                            SavedPlaylistRow(name: name, paths: savedLists[name] ?? [],
-                                             onPlay: {
-                                                 showPlaylists = false
-                                                 VideoQueue.shared.load(name)
-                                                 VideoQueueWindow.shared.show()
-                                             },
-                                             onDelete: {
-                                                 VideoQueue.shared.deleteSaved(name)
-                                                 savedLists = VideoQueue.saved()
-                                             })
-                        }
-                    }
-                }
-                .frame(width: 360, height: min(320, CGFloat(savedLists.count) * 32 + 10))
-            }
-        }
-        .padding(16)
     }
 
     private func addFolderOnce() {
@@ -3136,9 +3448,11 @@ struct VideoLibrarySheet: View {
         // Playlist on the left, library on the right, so the blue Mizzle Video Player button
         // ends up in the bottom right corner of the window (where Playlist is in the player).
         HStack(spacing: 0) {
-            VideoPlaylistPanel()
-                .frame(width: 320)
-            Divider()
+            if showPlaylist {
+                VideoPlaylistPanel()
+                    .frame(width: 320)
+                Divider()
+            }
             libraryBody
         }
     }
@@ -3232,14 +3546,14 @@ struct VideoLibrarySheet: View {
             Text("Plays ordinary video files straight from your Mac. Nothing is copied or changed. Your place in each video, favourites, ratings, bookmarks and notes are remembered on this Mac.")
                 .font(.footnote).foregroundStyle(.secondary)
             HStack(spacing: 12) {
-                Text("Select Video To Play").font(.headline)
+                Button { showPlaylist.toggle() } label: {
+                    Label(showPlaylist ? "Hide playlist" : "Show playlist", systemImage: "sidebar.left")
+                }
+                .help(showPlaylist ? "Hide the playlist on the left, for more room" : "Show the playlist on the left")
                 // Loading progress, then a green light once nothing is loading (like Mizzle Audio).
                 VideoLoadIndicator()
                 Spacer()
                 Button("Add files…", action: openFiles)
-                Button("Show playlists") { savedLists = VideoQueue.saved(); showPlaylists.toggle() }
-                    .help("Your saved video playlists")
-                    .popover(isPresented: $showPlaylists) { playlistsPopover }
                 Button("Add folder…", action: addFolderOnce)
                     .help("Adds the videos that are in a folder now (including its sub-folders)")
                 Button("Watch a folder…", action: addFolder)
@@ -3268,7 +3582,7 @@ struct VideoLibrarySheet: View {
     }
 }
 
-/// The video library ("Select Video To Play") in a window of its own, so it can be moved, resized and kept open.
+/// The video library (the Videos window) in a window of its own, so it can be moved, resized and kept open.
 final class VideoLibraryWindow: NSObject, NSWindowDelegate {
     static let shared = VideoLibraryWindow()
     private var window: NSWindow?
@@ -3474,6 +3788,7 @@ struct VideoAboutView: View {
                 "A Videos window with a list or a wall of series covers, Continue watching, favourites, ratings and watched folders.",
                 "Remembers where you stopped in every video. Clear empties Continue watching; Clear library\u{2026} empties the list (your video files are never deleted).",
                 "Folders are looked through in the background, so big folders don't freeze the window.",
+                "Hide playlist, at the bottom left, tucks the playlist away for more room; the same button brings it back.",
                 "The bottom row shows what is loading, then a green light that stays on once nothing is loading.",
                 "Get all covers saves every series cover on this Mac, so the wall shows straight away. List pictures are saved too.",
                 "Drop video files or folders on the Videos window or the player to add them.",
@@ -3483,6 +3798,7 @@ struct VideoAboutView: View {
                 "Audio and subtitle tracks, subtitle files, size, colour and timing; picture controls; chapters; A\u{2013}B loop; speed.",
                 "Bookmarks at any moment, screenshots saved to a folder, a sleep timer, and auto-play of the next video.",
                 "Skip intro: mark a show's intro once (Intro menu) and a Skip intro button appears in every episode, or have it skipped automatically.",
+                "Fast engine: on Macs with Apple silicon, most MP4 and MOV files scrub to the exact frame and change speed without a pause (Speed menu to turn it off).",
                 "Sound: volume boost up to 300% (200% for VLC formats), and evening out loud and quiet parts.",
                 "Point at the seek bar to see a picture of that moment and its time (pictures for MP4 and MOV).",
                 "Mini player: a small video window that floats above everything, with play controls when you point at it.",
@@ -3497,7 +3813,7 @@ struct VideoAboutView: View {
             ])
             VStack(alignment: .leading, spacing: 6) {
                 Link("Mizzle Video on GitHub", destination: URL(string: "https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/MizzleVideo")!)
-                Text("Released under the GNU General Public License v3.0. Includes VLCKit by VideoLAN (LGPL 2.1 or later). This software comes with no warranty.")
+                Text("Released under the GNU General Public License v3.0. Includes VLCKit by VideoLAN (LGPL 2.1 or later). Parts of the playback code adapted from FFWD, \u{00A9} 2026 Mstormer (GPL v3 or later). This software comes with no warranty.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
@@ -3529,6 +3845,7 @@ struct VideoAboutView: View {
                 ("S", "Screenshot"),
                 ("B", "Bookmark this moment"),
                 ("I", "Skip the intro (once it is set for the show)"),
+                ("T", "Show or hide the tools (Speed to Bookmarks)"),
                 ("\u{21E7}\u{2318}M", "Mini player"),
                 ("Esc", "Leave the mini player"),
                 ("\u{2318}L", "Open the Videos window (playlist and library)"),
@@ -3723,7 +4040,7 @@ final class VideoScrubPreview: ObservableObject {
 /// play or pause, and 10 seconds back or forward, with a thin progress line along the bottom.
 struct VideoMiniControls: View {
     @ObservedObject private var queue = VideoQueue.shared
-    @State private var hovering = false
+    @ViewState private var hovering = false
 
     var body: some View {
         ZStack {
@@ -3781,7 +4098,7 @@ struct VideoWindowDragArea: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-/// Next to "Select Video To Play": a spinner while folders are looked through, a bar with a percentage while
+/// Next to the Hide playlist button: a spinner while folders are looked through, a bar with a percentage while
 /// covers are made, and a small green light that stays on once nothing is loading.
 struct VideoLoadIndicator: View {
     @ObservedObject private var store = VideoLibraryStore.shared
