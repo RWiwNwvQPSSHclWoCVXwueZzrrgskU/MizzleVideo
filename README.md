@@ -1,4 +1,4 @@
-## Mizzle Video 1.2
+## Mizzle Video 1.3
 
 A video library and player for files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -35,6 +35,8 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 - **Skip intro**: mark a show's intro once (Intro menu) and a Skip intro button appears in every
   episode, or have intros skipped automatically.
 - **Sound**: volume boost up to 300% (200% for VLC formats), and evening out loud and quiet parts.
+- **File info** (⌘I, the button beside Repeat, or right-click a video in the list): the type of file, its
+  resolution, codecs, sound and subtitles, and which player it uses and why.
 - **Preview while scrubbing**: point at the seek bar to see a picture of that moment (MP4 and MOV).
 - **Mini player** (⇧⌘M): a small video window that floats above everything, with controls when
   you point at it.
@@ -54,6 +56,7 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 | , / . | Back or forward one frame |
 | I | Skip the intro |
 | T | Show or hide the tools (Speed to Bookmarks) |
+| ⌘I | File info |
 | ⇧⌘M | Mini player (Esc to leave it) |
 | ⌘? | Help and shortcuts |
 
@@ -69,6 +72,10 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 On first launch, Mizzle Video copies your library, favourites, ratings and resume points from Mizzle.
 Bookmarks are now kept in `~/Library/Application Support/Mizzle Video/`. Videos stored inside the
 Mizzle vault still play in Mizzle itself.
+
+### What's new in 1.3
+
+- File info: see what type of file a video is, what is inside it, and which player it uses
 
 ### What's new in 1.2
 

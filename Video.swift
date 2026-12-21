@@ -469,6 +469,31 @@ final class VLCBackend: NSObject {
     func setSubtitle(_ index: Int) { player.currentVideoSubTitleIndex = Int32(index) }
     func addSubtitleFile(_ url: URL) { _ = player.addPlaybackSlave(url, type: .subtitle, enforce: true) }
 
+    /// What VLC knows about the playing file's tracks (for File info).
+    var trackInfo: [VLCTrackInfo] {
+        guard let list = player.media?.tracksInformation as? [[AnyHashable: Any]] else { return [] }
+        func number(_ d: [AnyHashable: Any], _ key: String) -> Int { (d[key] as? NSNumber)?.intValue ?? 0 }
+        return list.compactMap { d in
+            let type = d[VLCMediaTracksInformationType] as? String
+            var t: VLCTrackInfo
+            if type == VLCMediaTracksInformationTypeVideo { t = VLCTrackInfo(kind: .video) }
+            else if type == VLCMediaTracksInformationTypeAudio { t = VLCTrackInfo(kind: .audio) }
+            else if type == VLCMediaTracksInformationTypeText { t = VLCTrackInfo(kind: .text) }
+            else { return nil }
+            // VLC keeps the four letters with the first one in the lowest byte
+            let code = (d[VLCMediaTracksInformationCodec] as? NSNumber)?.uint32Value ?? 0
+            if code != 0 { t.codec = String(decoding: [UInt8(code & 255), UInt8(code >> 8 & 255), UInt8(code >> 16 & 255), UInt8(code >> 24 & 255)], as: UTF8.self) }
+            t.width = number(d, VLCMediaTracksInformationVideoWidth)
+            t.height = number(d, VLCMediaTracksInformationVideoHeight)
+            let per = number(d, VLCMediaTracksInformationFrameRateDenominator)
+            if per > 0 { t.fps = Double(number(d, VLCMediaTracksInformationFrameRate)) / Double(per) }
+            t.channels = number(d, VLCMediaTracksInformationAudioChannelsNumber)
+            t.rate = number(d, VLCMediaTracksInformationAudioRate)
+            t.language = d[VLCMediaTracksInformationLanguage] as? String ?? ""
+            return t
+        }
+    }
+
     func snapshot(to path: String) { player.saveVideoSnapshot(at: path, withWidth: 0, andHeight: 0) }
 
     // The next few use selectors by name, so this still builds with a VLCKit that lacks one of them.
@@ -524,6 +549,7 @@ final class VLCBackend: NSObject {
     var currentSubtitle: Int { -1 }
     func setSubtitle(_ index: Int) {}
     func addSubtitleFile(_ url: URL) {}
+    var trackInfo: [VLCTrackInfo] { [] }
     func snapshot(to path: String) {}
     func setAudioDelay(_ seconds: Double) {}
     func setSubtitleDelay(_ seconds: Double) {}
@@ -819,6 +845,9 @@ final class VideoQueue: ObservableObject {
         vlc.boostPercent = boost
         fast?.setVolume(player.volume * Float(boost) / 100, muted: player.isMuted)
     }
+
+    /// The file that is open now, playing or paused.
+    var playingPath: String? { current?.path }
 
     // MARK: intros
 
@@ -1180,7 +1209,7 @@ final class VideoQueue: ObservableObject {
 
     // MARK: the fast engine (FastPlayer.swift)
 
-    private var coloursAreNeutral: Bool { brightness == 0 && contrast == 1 && saturation == 1 && gamma == 1 && hue == 0 }
+    var coloursAreNeutral: Bool { brightness == 0 && contrast == 1 && saturation == 1 && gamma == 1 && hue == 0 }
 
     private var fastPicture: FastPicture {
         FastPicture(rotation: rotation, flipH: flipH, flipV: flipV, zoom: zoom, panX: panX, panY: panY, shape: aspectMode)
@@ -2016,6 +2045,7 @@ struct VideoQueueView: View {
     @ViewState private var showPicture = false
     @ViewState private var showChapters = false
     @ViewState private var showSync = false
+    @ViewState private var showInfo = false
     @ViewState private var hoverX: CGFloat?            // where the pointer is over the seek bar
     @ViewState private var seekWidth: CGFloat = 1
     @ObservedObject private var preview = VideoScrubPreview.shared
@@ -2139,6 +2169,13 @@ struct VideoQueueView: View {
                     .foregroundStyle(queue.repeatMode == 0 ? Color.secondary : Color.accentColor)
             }
             .help(queue.repeatMode == 0 ? "Repeat: off" : (queue.repeatMode == 1 ? "Repeat: whole playlist" : "Repeat: this video"))
+            Button { showInfo.toggle() } label: { Image(systemName: "info.circle") }
+                .help("File info: the type of file, its picture and sound, and which player it uses (\u{2318}I)")
+                .keyboardShortcut("i", modifiers: .command)
+                .disabled(currentURL == nil)
+                .popover(isPresented: $showInfo) {
+                    if let url = currentURL { VideoFileInfoView(url: url, playing: true) }
+                }
             Spacer()
             Text(queue.index.map { queue.items.indices.contains($0) ? queue.items[$0].deletingPathExtension().lastPathComponent : "" } ?? "")
                 .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
@@ -3060,6 +3097,7 @@ struct VideoLibraryRow: View {
     let onRemove: (() -> Void)?
     @ViewState private var image: NSImage?
     @ViewState private var length = 0.0
+    @ViewState private var showInfo = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -3114,7 +3152,11 @@ struct VideoLibraryRow: View {
         .contextMenu {
             Button(meta.watched ? "Mark as not watched" : "Mark as watched", action: onToggleWatched)
             if let onRemove { Button("Remove from the library", action: onRemove) }
+            Button("File info") { showInfo = true }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        }
+        .popover(isPresented: $showInfo) {
+            VideoFileInfoView(url: url, playing: VideoQueue.shared.playingPath == url.path)
         }
         .task(id: url.path) {
             let result = await VideoLibraryStore.shared.info(for: url)
@@ -3800,6 +3842,7 @@ struct VideoAboutView: View {
                 "Skip intro: mark a show's intro once (Intro menu) and a Skip intro button appears in every episode, or have it skipped automatically.",
                 "Fast engine: on Macs with Apple silicon, most MP4 and MOV files scrub to the exact frame and change speed without a pause (Speed menu to turn it off).",
                 "Sound: volume boost up to 300% (200% for VLC formats), and evening out loud and quiet parts.",
+                "File info (the \u{24D8} beside Repeat, or right-click a video in the list): the type of file, resolution, codecs, sound, subtitles, and which player it uses.",
                 "Point at the seek bar to see a picture of that moment and its time (pictures for MP4 and MOV).",
                 "Mini player: a small video window that floats above everything, with play controls when you point at it.",
                 "The blue Playlist button (\u{2318}L) opens the Videos window; Mizzle Video Player (\u{2318}1) brings the player back.",
@@ -3846,6 +3889,7 @@ struct VideoAboutView: View {
                 ("B", "Bookmark this moment"),
                 ("I", "Skip the intro (once it is set for the show)"),
                 ("T", "Show or hide the tools (Speed to Bookmarks)"),
+                ("\u{2318}I", "File info: what type of file it is and which player it uses"),
                 ("\u{21E7}\u{2318}M", "Mini player"),
                 ("Esc", "Leave the mini player"),
                 ("\u{2318}L", "Open the Videos window (playlist and library)"),
