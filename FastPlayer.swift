@@ -347,10 +347,18 @@ final class FastVideoPlayback: FastVideo {
     private func syncPlayer(_ d: Int, gen g: Int, attempt: Int = 0) {
         guard !closed else { return }
         syncing = true
-        native.seek(to: index.middle(d)) { [weak self] ok in
+        native.seek(to: index.middle(d)) { [weak self] end in
             guard let self, g == self.settleGen, !self.closed else { return }
-            // interrupted with nothing newer behind it: try again rather than leave the player stopped
-            if !ok, attempt < 3 { self.syncPlayer(d, gen: g, attempt: attempt + 1); return }
+            switch end {
+            case .shown: break
+            case .interrupted:
+                // nothing newer behind it: try again rather than leave the player stopped
+                if attempt < 3 { self.syncPlayer(d, gen: g, attempt: attempt + 1); return }
+            case .stalled:
+                // a fresh decoder may do it; if not, AVPlayer takes the video from here
+                if attempt < 2 { self.syncPlayer(d, gen: g, attempt: attempt + 1) } else { self.failed() }
+                return
+            }
             self.syncing = false
             self.target = nil
             if self.resume {

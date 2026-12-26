@@ -1,4 +1,4 @@
-## Mizzle Video 1.3
+## Mizzle Video 1.4
 
 A video library and player for files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -35,6 +35,7 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 - **Skip intro**: mark a show's intro once (Intro menu) and a Skip intro button appears in every
   episode, or have intros skipped automatically.
 - **Sound**: volume boost up to 300% (200% for VLC formats), and evening out loud and quiet parts.
+- **AirPlay button**: choose where the sound plays, find AirPlay speakers, or send the Mac's picture to a TV.
 - **File info** (⌘I, the button beside Repeat, or right-click a video in the list): the type of file, its
   resolution, codecs, sound and subtitles, and which player it uses and why.
 - **Preview while scrubbing**: point at the seek bar to see a picture of that moment (MP4 and MOV).
@@ -72,6 +73,18 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 On first launch, Mizzle Video copies your library, favourites, ratings and resume points from Mizzle.
 Bookmarks are now kept in `~/Library/Application Support/Mizzle Video/`. Videos stored inside the
 Mizzle vault still play in Mizzle itself.
+
+### What's new in 1.4
+
+- An **AirPlay button** on the player. It lists your speakers and headphones, and opens the Mac's Sound settings
+  to find AirPlay speakers, or Displays settings to show the picture on a TV. Choosing an output here changes it
+  for the whole Mac.
+- While the sound goes to AirPlay, the standard player is used, because it keeps the picture in step.
+- If the Mac can't give the fast engine a video decoder, it tries a few times and then hands the video to the
+  standard player, instead of freezing.
+- A jump that stalls is tried again, and then handed to the standard player, instead of counting as done.
+- Bookmarks: a failed save now says so. A damaged bookmarks file is kept, and never written over.
+- Screenshots taken in the same second no longer replace each other.
 
 ### What's new in 1.3
 

@@ -402,6 +402,7 @@ final class ScrubEngine {
     private var retries = 0
     private var restartTarget = -1, restarts = 0      // fresh sessions started toward one frame without reaching it
     private var failedPrefetch = -1
+    private var laneMisses = 0             // times in a row the system had no decoder to give
     // shared with VideoToolbox's output thread (guarded by outLock)
     private let outLock = NSLock()
     private var shown = -1                 // decode index currently on screen
@@ -622,7 +623,16 @@ final class ScrubEngine {
             }
         }
         ensureLanes(1)
-        guard !lanes.isEmpty else { return }
+        guard !lanes.isEmpty else {
+            // no decoder to be had: a short wait and another go, then report it, rather than ask again without a pause
+            laneMisses += 1
+            Trace.log("no decoder (\(laneMisses))")
+            if laneMisses < 5 { _ = wake.wait(timeout: .now() + 0.1); return }
+            laneMisses = 0
+            if prefetching { failedPrefetch = t } else if current().1 == g { failedGen = g; onFail?(t) }
+            return
+        }
+        laneMisses = 0
         let lane: Lane
         if let l = lanes.first(where: { $0.gop == start && $0.next >= 0 && $0.next <= t }) {
             lane = l
@@ -1389,6 +1399,10 @@ final class NativePlayback {
     private var pumpPending = false
     private var targetQueuedGen = -1               // generation whose exact-seek target has reached the layer
     private var sessionBroken = false
+    private var sessionMisses = 0                  // times in a row the system had no decoder to give
+    private var sessionRetry = false               // another go is already planned
+    private var closed = false
+    private var lastDecoded = 0.0                  // host time the decoder last gave a picture
     private let fps: Double
     /// Constant-rate video stored with coarse timestamps (Matroska's are whole milliseconds: 33, 34, 33…)
     /// gets presentation times on an even grid; at 4x the uneven ones beat against a 120 Hz display.
@@ -1522,22 +1536,29 @@ final class NativePlayback {
 
     func cancelSeeks() { q.async { self.gen &+= 1 } }
 
-    func seek(to seconds: Double, completion: @escaping (Bool) -> Void) {
+    /// How a seek ended.
+    enum SeekEnd {
+        case shown              // its picture is up
+        case interrupted        // a newer seek took over
+        case stalled            // the decoder stopped before reaching the picture
+    }
+
+    func seek(to seconds: Double, completion: @escaping (SeekEnd) -> Void) {
         let wasPlaying = isPlaying
         sync.rate = 0
-        start(at: seconds) { [weak self] ok in
+        start(at: seconds) { [weak self] end in
             guard let self else { return }
             if wasPlaying && self.isPlaying {
                 if let s = self.sound { self.q.async { s.play(rate: self.rate) } }
                 else { self.sync.setRate(self.rate, time: self.sync.currentTime()) }
             }
-            completion(ok)
+            completion(end)
         }
     }
 
     func teardown() {
         pause()
-        q.sync { gen &+= 1; dropSession() }
+        q.sync { gen &+= 1; closed = true; dropSession() }
         display.sampleBufferRenderer.stopRequestingMediaData()
         sound?.stop()
     }
@@ -1548,7 +1569,7 @@ final class NativePlayback {
 
     /// Flush both renderers and restart feeding from the keyframe before `seconds`; frames before the
     /// target are decoded but never shown, so the first picture is the exact one.
-    private func start(at seconds: Double, completion: ((Bool) -> Void)? = nil) {
+    private func start(at seconds: Double, completion: ((SeekEnd) -> Void)? = nil) {
         let seconds = min(max(0, seconds), duration)
         q.async { [self] in
             let d = index.frame(at: seconds)
@@ -1576,23 +1597,36 @@ final class NativePlayback {
             sound?.pause()
             sound?.reset(at: Double(targetPTS) / Double(timescale))
             pump(g)
-            if let completion { waitForPicture(g, deadline: CACurrentMediaTime() + 2, completion) }
+            if let completion {
+                let now = CACurrentMediaTime()
+                waitForPicture(g, deadline: now + 2, limit: now + 15, completion)
+            }
         }
     }
 
-    private func waitForPicture(_ g: Int, deadline: Double, _ completion: @escaping (Bool) -> Void) {
-        guard g == gen else { DispatchQueue.main.async { completion(false) }; return }
+    /// Two seconds is plenty as a rule. After that a decoder still handing out pictures is given until `limit` (a long way
+    /// from the last keyframe in a large video); one that has gone quiet is reported as stalled.
+    private func waitForPicture(_ g: Int, deadline: Double, limit: Double, _ completion: @escaping (SeekEnd) -> Void) {
+        guard g == gen else { DispatchQueue.main.async { completion(.interrupted) }; return }
         let shown: Bool
         if #available(macOS 14.4, *) {
             // the target itself must have been queued: right after a flush the layer can still hand out the old picture
             shown = flushedGen == g && targetQueuedGen == g && display.sampleBufferRenderer.displayedPixelBuffer() != nil
         }
         else { shown = targetQueuedGen == g && CACurrentMediaTime() > deadline - 1.85 }
-        if shown || CACurrentMediaTime() > deadline {
-            DispatchQueue.main.async { completion(true) }
+        let now = CACurrentMediaTime()
+        // past the deadline, a picture handed to the layer counts: a covered or minimised window never says it is showing it
+        if shown || (now > deadline && targetQueuedGen == g) {
+            DispatchQueue.main.async { completion(.shown) }
             return
         }
-        q.asyncAfter(deadline: .now() + 0.004) { [weak self] in self?.waitForPicture(g, deadline: deadline, completion) }
+        if now > limit || (now > deadline && now - lastDecoded > 1) {
+            Trace.log("seek stalled")
+            sessionBroken = true                    // the next try gets a fresh decoder
+            DispatchQueue.main.async { completion(.stalled) }
+            return
+        }
+        q.asyncAfter(deadline: .now() + 0.004) { [weak self] in self?.waitForPicture(g, deadline: deadline, limit: limit, completion) }
     }
 
     /// How many pictures to keep decoded ahead: ~0.1 s of video at the current speed, at least 4.
@@ -1609,8 +1643,10 @@ final class NativePlayback {
     private func pump(_ g: Int, timer: Bool = false) {
         if timer { pumpPending = false }
         guard g == gen else { return }
+        guard !closed else { return }
         if session == nil { session = index.makeSession(realTime: true) }
-        guard let s = session else { return }
+        guard let s = session else { noDecoder(); return }
+        sessionMisses = 0
         let now = Int64((sync.currentTime().seconds * Double(index.timescale)).rounded(.down))
         queued.removeAll { $0 <= now }
         while vNext < index.samples.count && queued.count + reorder.count + inflight < lead {
@@ -1638,6 +1674,25 @@ final class NativePlayback {
         }
     }
 
+    /// The system had no decoder to give (another app may be holding it): try again shortly, and after a few goes let
+    /// AVPlayer have the file, or the picture would stay frozen while the sound went on.
+    private func noDecoder() {
+        guard !sessionRetry else { return }
+        sessionMisses += 1
+        Trace.log("no playback decoder (\(sessionMisses))")
+        if sessionMisses >= 6 {
+            sessionMisses = 0
+            if let f = onDamaged { DispatchQueue.main.async(execute: f) }
+            return
+        }
+        sessionRetry = true
+        q.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self else { return }
+            self.sessionRetry = false
+            self.pump(self.gen)
+        }
+    }
+
     private func decoded(_ g: Int, _ fed: Int64, _ status: OSStatus, _ image: CVImageBuffer?, _ t: CMTime) {
         guard g == gen else { return }
         inflight = max(0, inflight - 1)
@@ -1649,6 +1704,7 @@ final class NativePlayback {
             if fed >= hideBefore { badFrames += 1 }
             if badFrames == 3, let f = onDamaged { DispatchQueue.main.async(execute: f) }
         }
+        if status == noErr { lastDecoded = CACurrentMediaTime() }
         if status == noErr { badFrames = 0 }               // a run of failures is damage; one bad frame now and then isn't
         if status == noErr, let image, fed >= hideBefore {
             let at = reorder.firstIndex { $0.pts > fed } ?? reorder.count

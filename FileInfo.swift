@@ -21,12 +21,14 @@ struct VideoFileContext {
     var player: Player
     var fastEngineOn: Bool
     var coloursNeutral: Bool
+    var airPlay = false
     var vlcTracks: [VLCTrackInfo] = []
     var vlcLength = 0.0
 
     @MainActor static func now(for url: URL, playing: Bool) -> VideoFileContext {
         let q = VideoQueue.shared
-        var c = VideoFileContext(player: .notPlaying, fastEngineOn: q.fastEngine, coloursNeutral: q.coloursAreNeutral)
+        var c = VideoFileContext(player: .notPlaying, fastEngineOn: q.fastEngine, coloursNeutral: q.coloursAreNeutral,
+                                 airPlay: SoundOutputs.shared.airPlayOn)
         guard playing else { return c }
         c.player = q.usingVLC ? .vlc : (q.usingFast ? .fast : .standard)
         if q.usingVLC {
@@ -102,6 +104,7 @@ struct VideoFileInfo {
         func because(_ why: String) { if reason == nil { reason = why } }
         if !FastVideoPlayer.supported { because("the fast engine needs Apple silicon and macOS 14.2 or later") }
         if !context.fastEngineOn { because("the fast engine is turned off in the Speed menu") }
+        if context.airPlay { because("it keeps the picture in step with AirPlay sound") }
         if !context.coloursNeutral { because("the picture's colours are changed") }
         if !FastVideoPlayer.suits(url) { because("the file is on a network drive") }
 

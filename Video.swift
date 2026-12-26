@@ -89,6 +89,17 @@ enum SubtitleParser {
     }
 }
 
+/// "name.ext" in this folder, or "name 2.ext", "name 3.ext" and so on if that is taken.
+func freeName(in folder: URL, _ name: String, _ ext: String) -> URL {
+    var url = folder.appendingPathComponent(name + "." + ext)
+    var n = 2
+    while (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil {
+        url = folder.appendingPathComponent("\(name) \(n).\(ext)")
+        n += 1
+    }
+    return url
+}
+
 /// Bookmarks (a note at a moment in a video) are kept on this Mac, in a small file in the app's folder.
 final class VideoHooks: ObservableObject {
     static let shared = VideoHooks()
@@ -102,16 +113,81 @@ final class VideoHooks: ObservableObject {
         return dir.appendingPathComponent("Bookmarks.json")
     }
 
+    /// The saved file couldn't be read, so it mustn't be written over.
+    private var unreadable = false
+    private var told = false
+
     func notes() -> [VideoNote] {
         if let cache { return cache }
-        let loaded = (try? Data(contentsOf: fileURL)).flatMap { try? JSONDecoder().decode([VideoNote].self, from: $0) } ?? []
-        cache = loaded
-        return loaded
+        let file = fileURL
+        let data: Data
+        do {
+            data = try Data(contentsOf: file)
+        } catch {
+            var info = stat()
+            if lstat(file.path, &info) != 0, errno == ENOENT {               // no bookmarks yet
+                unreadable = false
+                cache = []
+                return []
+            }
+            unreadable = true                                                // asked again next time
+            tellOnce("Your bookmarks can\u{2019}t be read right now",
+                     "Nothing has been changed. New bookmarks can\u{2019}t be saved until the file can be read again.\n\n\(error.localizedDescription)")
+            return []
+        }
+        if let loaded = try? JSONDecoder().decode([VideoNote].self, from: data) {
+            unreadable = false
+            cache = loaded
+            return loaded
+        }
+        // Damaged: put it aside under another name, so nothing in it is lost, and start a new list.
+        let aside = freeName(in: file.deletingLastPathComponent(), "Bookmarks (damaged)", "json")
+        do {
+            try FileManager.default.moveItem(at: file, to: aside)
+            unreadable = false
+            cache = []
+            tellOnce("Your bookmarks file was damaged",
+                     "It has been kept as \u{201C}\(aside.lastPathComponent)\u{201D} in Library/Application Support/Mizzle Video, and a new list has been started.")
+        } catch {
+            unreadable = true
+            tellOnce("Your bookmarks file is damaged",
+                     "It has been left as it is. New bookmarks can\u{2019}t be saved.\n\n\(error.localizedDescription)")
+        }
+        return []
     }
 
-    func saveNotes(_ list: [VideoNote]) {
-        cache = list
-        if let data = try? JSONEncoder().encode(list) { try? data.write(to: fileURL, options: .atomic) }
+    /// False if the list couldn't be saved; the bookmarks then stay as they were.
+    @discardableResult
+    func saveNotes(_ list: [VideoNote]) -> Bool {
+        guard !unreadable else {
+            tell("The bookmark change was not saved", "The bookmarks file can\u{2019}t be read, so it has been left alone.")
+            return false
+        }
+        do {
+            try JSONEncoder().encode(list).write(to: fileURL, options: .atomic)
+            cache = list
+            return true
+        } catch {
+            tell("The bookmark change was not saved", error.localizedDescription)
+            return false
+        }
+    }
+
+    private func tellOnce(_ title: String, _ text: String) {
+        guard !told else { return }
+        told = true
+        tell(title, text)
+    }
+
+    /// Shown a moment later: bookmarks are read while a window is being drawn, which is no time for an alert.
+    private func tell(_ title: String, _ text: String) {
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = title
+            alert.informativeText = text
+            alert.runModal()
+        }
     }
 }
 
@@ -975,6 +1051,11 @@ final class VideoQueue: ObservableObject {
                 self.statusChanged(status)
             }
             .store(in: &cancellables)
+        SoundOutputs.shared.$airPlayOn
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.airPlayChanged() }
+            .store(in: &cancellables)
     }
 
     static func clock(_ seconds: Double) -> String {
@@ -1215,7 +1296,8 @@ final class VideoQueue: ObservableObject {
         FastPicture(rotation: rotation, flipH: flipH, flipV: flipV, zoom: zoom, panX: panX, panY: panY, shape: aspectMode)
     }
 
-    private func fastWanted(_ url: URL) -> Bool { fastEngine && coloursAreNeutral && FastVideoPlayer.suits(url) }
+    /// Over AirPlay the sound is heard about two seconds late. AVPlayer holds the picture back to match, so it plays these.
+    private func fastWanted(_ url: URL) -> Bool { fastEngine && !SoundOutputs.shared.airPlayOn && coloursAreNeutral && FastVideoPlayer.suits(url) }
 
     private func beginFast(_ url: URL, at start: Double, play: Bool, audio: Int? = nil) {
         endFast()
@@ -1292,6 +1374,11 @@ final class VideoQueue: ObservableObject {
         scrubTime = nil
         endFast()
         beginStandard(url, at: at, play: go)
+    }
+
+    /// The Mac's sound moved to or from AirPlay. Coming back, the fast engine starts again with the next video.
+    private func airPlayChanged() {
+        if usingFast, SoundOutputs.shared.airPlayOn { switchToStandard() }
     }
 
     private func fastEngineChanged() {
@@ -1932,8 +2019,10 @@ final class VideoQueue: ObservableObject {
             }
             guard let folder else { return }
             do {
-                try data.write(to: folder.appendingPathComponent(name), options: .atomic)
-                self.say("Saved \(name)")
+                // two pictures from the same second both stay
+                let file = freeName(in: folder, (name as NSString).deletingPathExtension, "png")
+                try data.write(to: file, options: .atomic)
+                self.say("Saved \(file.lastPathComponent)")
             } catch {
                 self.say("Could not save: \(error.localizedDescription)")
             }
@@ -1957,7 +2046,7 @@ final class VideoQueue: ObservableObject {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let hooks = VideoHooks.shared
         let note = VideoNote(path: url.path, name: url.lastPathComponent, time: t, text: field.stringValue)
-        hooks.saveNotes(hooks.notes() + [note])
+        guard hooks.saveNotes(hooks.notes() + [note]) else { return }
         hooks.revision += 1
         say("Bookmark saved")
     }
@@ -2180,6 +2269,7 @@ struct VideoQueueView: View {
             Text(queue.index.map { queue.items.indices.contains($0) ? queue.items[$0].deletingPathExtension().lastPathComponent : "" } ?? "")
                 .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
             Spacer()
+            SoundOutputMenu { queue.say($0) }
             Button { VideoQueueWindow.shared.setMini(true) } label: { Image(systemName: "pip.enter") }
                 .help("Mini player: a small video window that stays on top (\u{21E7}\u{2318}M)")
                 .keyboardShortcut("m", modifiers: [.command, .shift])
@@ -3842,6 +3932,7 @@ struct VideoAboutView: View {
                 "Skip intro: mark a show's intro once (Intro menu) and a Skip intro button appears in every episode, or have it skipped automatically.",
                 "Fast engine: on Macs with Apple silicon, most MP4 and MOV files scrub to the exact frame and change speed without a pause (Speed menu to turn it off).",
                 "Sound: volume boost up to 300% (200% for VLC formats), and evening out loud and quiet parts.",
+                "AirPlay button: choose where the sound plays, find AirPlay speakers, or send the Mac's picture to a TV.",
                 "File info (the \u{24D8} beside Repeat, or right-click a video in the list): the type of file, resolution, codecs, sound, subtitles, and which player it uses.",
                 "Point at the seek bar to see a picture of that moment and its time (pictures for MP4 and MOV).",
                 "Mini player: a small video window that floats above everything, with play controls when you point at it.",
