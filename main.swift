@@ -95,6 +95,7 @@ final class VideoAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func togglePlayer() { VideoQueueWindow.shared.toggle() }
+    @objc private func toggleFullScreenVideo() { VideoFullScreen.shared.toggle() }
     @objc private func showLibrary() { VideoLibraryWindow.shared.showLibrary() }
     @objc private func playPause() { VideoQueue.shared.togglePlayPause() }
     @objc private func nextVideo() { VideoQueue.shared.advance(auto: false) }
@@ -158,6 +159,10 @@ final class VideoAppDelegate: NSObject, NSApplicationDelegate {
         lib.keyEquivalentModifierMask = [.command, .option]
         lib.target = self
         player.addItem(lib)
+        let full = NSMenuItem(title: "Full screen, in or out", action: #selector(toggleFullScreenVideo), keyEquivalent: "f")
+        full.keyEquivalentModifierMask = [.command, .control]
+        full.target = self
+        player.addItem(full)
         playerItem.submenu = player
         main.addItem(playerItem)
 

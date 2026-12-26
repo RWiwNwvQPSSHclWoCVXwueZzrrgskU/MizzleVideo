@@ -20,8 +20,8 @@ cd "$(dirname "$0")"
 APP_NAME="Mizzle Video"
 EXEC_NAME="MizzleVideo"
 BUNDLE_ID="com.example.MizzleVideo"
-SOURCES=(main.swift Video.swift Scrub.swift FastPlayer.swift FFWDEngine.swift FileInfo.swift Outputs.swift)
-VERSION="1.4"
+SOURCES=(main.swift Video.swift Scrub.swift FastPlayer.swift FFWDEngine.swift FileInfo.swift Outputs.swift FullScreen.swift)
+VERSION="1.5"
 MIN_MACOS="13.0"
 
 for f in "${SOURCES[@]}"; do
@@ -63,6 +63,18 @@ fi
 if [ -z "$VLC_FW" ] && [ -d "$HOME/Desktop/Github" ]; then
     VLC_FW="$(find "$HOME/Desktop/Github" -maxdepth 6 -type d -name VLCKit.framework \
         -not -path "*ios*" -not -path "*tvos*" -not -path "*xros*" -not -path "*.app/*" 2>/dev/null | head -1 || true)"
+fi
+
+# An app that was built with VLCKit has all of it inside, so one that is already installed will do.
+if [ -z "$VLC_FW" ]; then
+    for app in "/Applications/Mizzle Video.app" "$HOME/Applications/Mizzle Video.app" "/Applications/Mizzle.app" "$HOME/Applications/Mizzle.app"; do
+        if [ -e "$app/Contents/Frameworks/VLCKit.framework/Headers/VLCKit.h" ]; then
+            echo "Copying VLCKit from $app..."
+            ditto "$app/Contents/Frameworks/VLCKit.framework" "VLCKit.framework"
+            VLC_FW="VLCKit.framework"
+            break
+        fi
+    done
 fi
 
 ARCHS=(arm64 x86_64)
@@ -147,7 +159,7 @@ cat > "$APP_NAME.app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>7</string>
+    <string>8</string>
 $ICON_PLIST
     <key>LSMinimumSystemVersion</key>
     <string>$MIN_MACOS</string>

@@ -1,4 +1,4 @@
-## Mizzle Video 1.4
+## Mizzle Video 1.5
 
 A video library and player for files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -39,6 +39,8 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 - **File info** (⌘I, the button beside Repeat, or right-click a video in the list): the type of file, its
   resolution, codecs, sound and subtitles, and which player it uses and why.
 - **Preview while scrubbing**: point at the seek bar to see a picture of that moment (MP4 and MOV).
+- **Full screen** (F, or double-click the video): the video fills the display, and the controls and pointer fade away
+  until you move the mouse.
 - **Mini player** (⇧⌘M): a small video window that floats above everything, with controls when
   you point at it.
 - Both windows keep their blue button in the bottom right: **Playlist** (⌘L) in the player opens
@@ -50,7 +52,9 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 | Space | Play or pause |
 | ← / → | Back or forward 10 seconds |
 | ↑ / ↓ | Volume up or down |
-| F / M | Full screen / mute |
+| F, or double-click the video | Full screen, in and out (Esc also leaves it) |
+| H | In full screen, hide or show the controls |
+| M | Mute |
 | N / P | Next or previous video |
 | [ / ] | Slower or faster playback |
 | S / B | Screenshot / bookmark this moment |
@@ -73,6 +77,16 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 On first launch, Mizzle Video copies your library, favourites, ratings and resume points from Mizzle.
 Bookmarks are now kept in `~/Library/Application Support/Mizzle Video/`. Videos stored inside the
 Mizzle vault still play in Mizzle itself.
+
+### What's new in 1.5
+
+- **True full screen**: the video fills the whole display. The controls sit on top of it and fade away with the pointer
+  after three seconds. Moving the mouse or pressing a key brings them back, and they stay while the video is paused.
+- A **full screen button** beside the mini player one. You can also double-click the video, press F, or use the Player
+  menu (⌃⌘F). Esc leaves full screen.
+- A **Hide** button (or H) puts the controls away at once. They stay away while the video is paused, until you move the
+  mouse properly or press a key.
+- Subtitles move up while the controls are showing, so they aren't covered.
 
 ### What's new in 1.4
 
@@ -136,7 +150,8 @@ and zips it for sharing (add `--no-open` to stop it opening the app afterwards).
 
 **VLCKit (optional, for MKV, AVI, WebM and more):** download VLCKit for macOS from VideoLAN and put
 the unpacked folder or `VLCKit.framework` next to `build.sh`, or put the `VLCKit-master` source
-folder there and the script downloads the built version once. Without it the app still builds and
+folder there and the script downloads the built version once. If Mizzle Video is already in your
+Applications folder, the script takes VLCKit from there. Without it the app still builds and
 plays the formats macOS supports. VLCKit is not stored in this repo.
 
 ## VLCKit

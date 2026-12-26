@@ -704,6 +704,8 @@ final class VideoQueue: ObservableObject {
     }
     static let toolsHiddenMessage = "Tools hidden. Press T to show them"      // shown at the top left; other messages are centred
     @Published var miniMode = false        // the player is shrunk to a small floating window
+    @Published var fullScreen = false      // the video fills the display. See FullScreen.swift
+    @Published var controlsVisible = true  // in full screen they fade away
     @Published var resumedAt: Double?
     @Published var isPlaying = false
     @Published var message: String?
@@ -2081,16 +2083,19 @@ final class VideoQueue: ObservableObject {
 struct PlainPlayerView: NSViewRepresentable {
     let player: AVPlayer
     var fill = false
+    var bare = false            // no controls of its own: in full screen the player's are over the video
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.player = player
         view.controlsStyle = .floating
         view.allowsPictureInPicturePlayback = true
-        view.showsFullScreenToggleButton = true
+        view.showsFullScreenToggleButton = false      // the player window goes full screen itself
         return view
     }
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
         nsView.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        let style: AVPlayerViewControlsStyle = bare ? .none : .floating
+        if nsView.controlsStyle != style { nsView.controlsStyle = style }
     }
 }
 
@@ -2243,6 +2248,9 @@ struct VideoQueueView: View {
         .zIndex(1)
     }
 
+    /// In full screen the controls are over the bottom of the picture, so subtitles move up out of their way.
+    private var controlsCoverVideo: Bool { queue.fullScreen && queue.controlsVisible }
+
     private var transport: some View {
         HStack(spacing: 10) {
             Button { queue.previous() } label: { Image(systemName: "backward.end.fill") }.help("Previous (P)")
@@ -2274,6 +2282,14 @@ struct VideoQueueView: View {
                 .help("Mini player: a small video window that stays on top (\u{21E7}\u{2318}M)")
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(queue.items.isEmpty)
+            if queue.fullScreen {
+                Button { VideoFullScreen.shared.toggleControls() } label: { Text("Hide") }
+                    .help("Hide these controls now (H). Move the mouse to bring them back.")
+            }
+            Button { VideoFullScreen.shared.toggle() } label: {
+                Image(systemName: queue.fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            }
+            .help(queue.fullScreen ? "Leave full screen (F, Esc, or double-click the video)" : "Full screen (F, or double-click the video)")
             Toggle(isOn: Binding(get: { queue.onTop }, set: { VideoQueueWindow.shared.setOnTop($0) })) {
                 Image(systemName: "pin")
             }.toggleStyle(.button).help("Keep this window on top")
@@ -2613,7 +2629,7 @@ struct VideoQueueView: View {
                 ZStack(alignment: .bottom) {
                     if queue.usingVLC { VLCHostView() }
                     else if queue.usingFast { FastHostView(view: queue.fastView).id(queue.fastView.map { ObjectIdentifier($0) }) }
-                    else { PlainPlayerView(player: queue.player, fill: queue.aspectMode == 1) }
+                    else { PlainPlayerView(player: queue.player, fill: queue.aspectMode == 1, bare: queue.fullScreen) }
                     if queue.items.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "film").font(.system(size: 40)).foregroundStyle(.secondary)
@@ -2630,9 +2646,10 @@ struct VideoQueueView: View {
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.large)
                                 .help("Jump to the end of this show's intro (I)")
+                                .keepsItsClicks()
                         }
                         .padding(.trailing, 24)
-                        .padding(.bottom, 24)
+                        .padding(.bottom, controlsCoverVideo ? 150 : 24)
                     }
                     if !queue.subtitle.isEmpty {
                         Text(queue.subtitle)
@@ -2641,7 +2658,7 @@ struct VideoQueueView: View {
                             .multilineTextAlignment(.center)
                             .shadow(color: .black, radius: 2).shadow(color: .black, radius: 2)
                             .padding(.horizontal, 24)
-                            .padding(.bottom, 64)
+                            .padding(.bottom, controlsCoverVideo ? 150 : 64)
                             .allowsHitTesting(false)
                     }
                     VStack {
@@ -2655,6 +2672,7 @@ struct VideoQueueView: View {
                             }
                             .font(.callout).padding(12)
                             .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 10)).foregroundColor(.white)
+                            .keepsItsClicks()
                             .padding(.top, 12).padding(.horizontal, 24)
                         }
                         if let m = queue.message {
@@ -2671,6 +2689,7 @@ struct VideoQueueView: View {
                             }
                             .font(.callout).padding(.horizontal, 12).padding(.vertical, 6)
                             .background(.black.opacity(0.7), in: Capsule()).foregroundColor(.white)
+                            .keepsItsClicks()
                             .padding(.top, 12)
                         }
                         if let r = queue.resumedAt {
@@ -2680,13 +2699,22 @@ struct VideoQueueView: View {
                             }
                             .font(.callout).padding(.horizontal, 12).padding(.vertical, 6)
                             .background(.black.opacity(0.7), in: Capsule()).foregroundColor(.white)
+                            .keepsItsClicks()
                         }
                         Spacer()
                     }
                     .allowsHitTesting(queue.resumedAt != nil || queue.problem != nil || queue.nextCountdown != nil)
                     if queue.miniMode { VideoMiniControls() }
+                    if queue.fullScreen {
+                        FullScreenControls(isVisible: queue.controlsVisible) {
+                            seekBar
+                            transport.padding(.bottom, queue.showTools ? 0 : 8)
+                            if queue.showTools { tools }
+                        }
+                    }
                 }
-                if !queue.miniMode {
+                .background(VideoClickArea(kind: .video))
+                if !queue.miniMode && !queue.fullScreen {
                     seekBar
                     transport.padding(.bottom, queue.showTools ? 0 : 8)
                     if queue.showTools { tools }
@@ -2832,6 +2860,7 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
         Self.keepTitleBarReachable(w)
         window = w
         installKeys()
+        VideoFullScreen.shared.attach(to: w)
         w.makeKeyAndOrderFront(nil)
     }
 
@@ -2858,7 +2887,7 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
 
     func setOnTop(_ on: Bool) {
         VideoQueue.shared.onTop = on
-        if !VideoQueue.shared.miniMode { window?.level = on ? .floating : .normal }
+        if !VideoQueue.shared.miniMode && !VideoQueue.shared.fullScreen { window?.level = on ? .floating : .normal }
     }
 
     private var fullFrame: NSRect?
@@ -2911,10 +2940,14 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
             if w.firstResponder is NSText { return event }
             if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty { return event }
             let q = VideoQueue.shared
+            if q.fullScreen, event.charactersIgnoringModifiers?.lowercased() == "h" {
+                VideoFullScreen.shared.toggleControls()
+                return nil
+            }
+            VideoFullScreen.shared.noteActivity()       // shows the controls for a moment
             switch event.keyCode {
-            case 53:
-                guard q.miniMode else { return event }
-                self.setMini(false)                     // Esc leaves the mini player
+            case 53:                                    // Esc leaves the mini player, or full screen
+                if q.miniMode { self.setMini(false) } else if q.fullScreen { VideoFullScreen.shared.toggle() } else { return event }
             case 49: q.togglePlayPause()
             case 123: q.skip(-10)
             case 124: q.skip(10)
@@ -2922,7 +2955,7 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
             case 125: q.changeVolume(-0.05)
             default:
                 switch event.charactersIgnoringModifiers?.lowercased() {
-                case "f": w.toggleFullScreen(nil)
+                case "f": VideoFullScreen.shared.toggle()
                 case "m": q.toggleMute()
                 case "n": q.advance(auto: false)
                 case "p": q.previous()
@@ -2945,8 +2978,14 @@ final class VideoQueueWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    func windowWillEnterFullScreen(_ notification: Notification) { VideoFullScreen.shared.willEnter() }
+    func windowWillExitFullScreen(_ notification: Notification) { VideoFullScreen.shared.willExit() }
+    func windowDidExitFullScreen(_ notification: Notification) { VideoFullScreen.shared.didExit() }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { VideoFullScreen.shared.didExit() }
+
     func windowWillClose(_ notification: Notification) {
         if VideoQueue.shared.miniMode { setMini(false) }        // so the full-size window is what's remembered
+        VideoFullScreen.shared.detach()
         if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
         VideoQueue.shared.onTop = false
         VideoQueue.shared.endSession()
@@ -3935,6 +3974,7 @@ struct VideoAboutView: View {
                 "AirPlay button: choose where the sound plays, find AirPlay speakers, or send the Mac's picture to a TV.",
                 "File info (the \u{24D8} beside Repeat, or right-click a video in the list): the type of file, resolution, codecs, sound, subtitles, and which player it uses.",
                 "Point at the seek bar to see a picture of that moment and its time (pictures for MP4 and MOV).",
+                "Full screen: the video fills the display, and the controls fade away until you move the mouse.",
                 "Mini player: a small video window that floats above everything, with play controls when you point at it.",
                 "The blue Playlist button (\u{2318}L) opens the Videos window; Mizzle Video Player (\u{2318}1) brings the player back.",
             ])
@@ -3971,7 +4011,8 @@ struct VideoAboutView: View {
                 ("Space", "Play or pause"),
                 ("\u{2190} / \u{2192}", "Back or forward 10 seconds"),
                 ("\u{2191} / \u{2193}", "Volume up or down"),
-                ("F", "Full screen"),
+                ("F", "Full screen, in and out"),
+                ("H", "In full screen, hide or show the controls"),
                 ("M", "Mute or unmute"),
                 ("N / P", "Next or previous video"),
                 ("[ / ]", "Slower or faster"),
@@ -3982,7 +4023,7 @@ struct VideoAboutView: View {
                 ("T", "Show or hide the tools (Speed to Bookmarks)"),
                 ("\u{2318}I", "File info: what type of file it is and which player it uses"),
                 ("\u{21E7}\u{2318}M", "Mini player"),
-                ("Esc", "Leave the mini player"),
+                ("Esc", "Leave full screen or the mini player"),
                 ("\u{2318}L", "Open the Videos window (playlist and library)"),
             ])
             keys("In the Videos window", [
@@ -4000,7 +4041,8 @@ struct VideoAboutView: View {
             ])
             keys("With the mouse", [
                 ("Click a cover", "Open a series to see its episodes"),
-                ("Double-click", "Play a series, from where you left off"),
+                ("Double-click the video", "Full screen, in and out"),
+                ("Double-click a cover", "Play a series, from where you left off"),
                 ("Right-click", "More choices for videos and series"),
                 ("Drag in", "Drop video files or folders on either window to add them"),
                 ("Menu bar icon", "Click to show or hide; right-click for controls"),
