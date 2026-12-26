@@ -706,6 +706,10 @@ final class VideoQueue: ObservableObject {
     @Published var miniMode = false        // the player is shrunk to a small floating window
     @Published var fullScreen = false      // the video fills the display. See FullScreen.swift
     @Published var controlsVisible = true  // in full screen they fade away
+    /// Whether they do that by themselves. If not, they stay until the Hide button or H.
+    @Published var autoHideControls: Bool = UserDefaults.standard.object(forKey: "videoAutoHideControls") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoHideControls, forKey: "videoAutoHideControls") }
+    }
     @Published var resumedAt: Double?
     @Published var isPlaying = false
     @Published var message: String?
@@ -2283,8 +2287,11 @@ struct VideoQueueView: View {
                 .keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(queue.items.isEmpty)
             if queue.fullScreen {
+                Toggle("Auto-hide", isOn: $queue.autoHideControls).toggleStyle(.checkbox).fixedSize()
+                    .help("Hide these controls by themselves after 3 seconds. Untick it to keep them until you press Hide.")
                 Button { VideoFullScreen.shared.toggleControls() } label: { Text("Hide") }
-                    .help("Hide these controls now (H). Move the mouse to bring them back.")
+                    .help(queue.autoHideControls ? "Hide these controls now (H). Move the mouse to bring them back."
+                          : "Hide these controls (H). Press H again, or move the pointer to the bottom of the screen, to bring them back.")
             }
             Button { VideoFullScreen.shared.toggle() } label: {
                 Image(systemName: queue.fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -3974,7 +3981,7 @@ struct VideoAboutView: View {
                 "AirPlay button: choose where the sound plays, find AirPlay speakers, or send the Mac's picture to a TV.",
                 "File info (the \u{24D8} beside Repeat, or right-click a video in the list): the type of file, resolution, codecs, sound, subtitles, and which player it uses.",
                 "Point at the seek bar to see a picture of that moment and its time (pictures for MP4 and MOV).",
-                "Full screen: the video fills the display, and the controls fade away until you move the mouse.",
+                "Full screen: the video fills the display, and the controls fade away until you move the mouse. Untick Auto-hide to keep them until you press Hide.",
                 "Mini player: a small video window that floats above everything, with play controls when you point at it.",
                 "The blue Playlist button (\u{2318}L) opens the Videos window; Mizzle Video Player (\u{2318}1) brings the player back.",
             ])

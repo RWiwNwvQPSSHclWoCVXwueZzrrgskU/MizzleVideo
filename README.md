@@ -1,4 +1,4 @@
-## Mizzle Video 1.5
+## Mizzle Video 1.5.1
 
 A video library and player for files on your Mac. No streaming, no accounts. It used to live inside
 [Mizzle](https://github.com/RWiwNwvQPSSHclWoCVXwueZzrrgskU/Mizzle) and is now its own app.
@@ -77,6 +77,11 @@ A video library and player for files on your Mac. No streaming, no accounts. It 
 On first launch, Mizzle Video copies your library, favourites, ratings and resume points from Mizzle.
 Bookmarks are now kept in `~/Library/Application Support/Mizzle Video/`. Videos stored inside the
 Mizzle vault still play in Mizzle itself.
+
+### What's new in 1.5.1
+
+- An **Auto-hide** tick box beside Hide in full screen. Untick it and the controls stay until you press Hide (or H). Press H
+  again, or move the pointer to the bottom of the screen, to bring them back. Mizzle Video remembers your choice.
 
 ### What's new in 1.5
 

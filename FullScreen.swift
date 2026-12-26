@@ -11,8 +11,11 @@ struct ControlsClock {
     static let creep = 10.0                 // points
 
     private(set) var lastActivity = 0.0
+    private(set) var lastMoved = 0.0        // of the pointer, even when it didn't bring the controls back
     private var lastPointer = CGPoint.zero
     private var hiddenAt: Double?           // when they were hidden by hand, with the button or H
+    var fadesByItself = true                // the Auto-hide setting
+    var isHiddenByHand: Bool { hiddenAt != nil }
 
     mutating func activity(at time: Double) {
         lastActivity = time
@@ -26,24 +29,29 @@ struct ControlsClock {
     }
 
     /// True if the pointer has really moved. macOS also reports a move when only what is under it has changed.
-    mutating func pointerMoved(to point: CGPoint, at time: Double) -> Bool {
+    /// With Auto-hide off, they were put away on purpose, so only going down to where they were (`atTheBottom`) brings them back.
+    mutating func pointerMoved(to point: CGPoint, at time: Double, atTheBottom: Bool = false) -> Bool {
         let distance = hypot(point.x - lastPointer.x, point.y - lastPointer.y)
         if let hiddenAt {
             // Letting go of the mouse after pressing the button shouldn't bring them straight back.
-            guard time - hiddenAt > 0.7, distance > 60 else { return false }
+            guard time - hiddenAt > 0.7, distance > 60, fadesByItself || atTheBottom else {
+                if distance > Self.creep { lastMoved = time }
+                return false
+            }
             self.hiddenAt = nil
         }
         // A hand resting on the mouse makes it creep a little. That isn't somebody wanting the controls.
         guard distance > Self.creep else { return false }
         lastPointer = point
         lastActivity = time
+        lastMoved = time
         return true
     }
 
     /// `isNeeded` is when they have to stay: paused, or something opened from them is in use.
     mutating func shouldShow(at time: Double, isNeeded: Bool, pointerIsOver: Bool) -> Bool {
         if hiddenAt != nil { return false }
-        if isNeeded { lastActivity = time }
+        if isNeeded || !fadesByItself { lastActivity = time }
         return time - lastActivity < (pointerIsOver ? Self.patienceOverControls : Self.patience)
     }
 }
@@ -119,6 +127,9 @@ final class VideoFullScreen {
     /// Something was pressed, so show the controls for a moment.
     func noteActivity() {
         guard VideoQueue.shared.fullScreen else { return }
+        // With Auto-hide off, playing and skipping leave controls that were put away where they are.
+        clock.fadesByItself = VideoQueue.shared.autoHideControls
+        if !clock.fadesByItself && clock.isHiddenByHand { return }
         clock.activity(at: now)
         setVisible(true)
     }
@@ -130,7 +141,8 @@ final class VideoFullScreen {
             clock.hide(at: now, pointer: NSEvent.mouseLocation)
             setVisible(false)
         } else {
-            noteActivity()
+            clock.activity(at: now)
+            setVisible(true)
         }
     }
 
@@ -148,15 +160,17 @@ final class VideoFullScreen {
         // Dragging the seek bar and open menus need no check: macOS holds this timer until they are finished.
         let popUp = hasPopUp(window)
         let isNeeded = !queue.isPlaying || popUp
+        clock.fadesByItself = queue.autoHideControls
         let over = VideoClickMarks.isOverGuard(window.mouseLocationOutsideOfEventStream, in: window)
         let show = clock.shouldShow(at: now, isNeeded: isNeeded, pointerIsOver: over)
         if Self.explains {
             say(!show ? "hidden" : !queue.isPlaying ? "showing: the video is paused" : popUp ? "showing: a pop-up is open"
+                : !queue.autoHideControls ? "showing: Auto-hide is off"
                 : over ? "showing: the pointer is on the controls (6 seconds)" : "showing: counting down 3 seconds")
         }
         setVisible(show)
         // The pointer comes back by itself as soon as the mouse moves.
-        if !show && window.isKeyWindow && NSApp.isActive { NSCursor.setHiddenUntilMouseMoves(true) }
+        if !show && window.isKeyWindow && NSApp.isActive && now - clock.lastMoved > 1 { NSCursor.setHiddenUntilMouseMoves(true) }
     }
 
     /// A pop-up from one of the buttons is in use. macOS attaches other windows to the player in full screen,
@@ -181,7 +195,9 @@ final class VideoFullScreen {
         let queue = VideoQueue.shared
         if queue.fullScreen {
             if event.type == .mouseMoved || event.type == .leftMouseDragged {
-                if clock.pointerMoved(to: NSEvent.mouseLocation, at: now) {
+                clock.fadesByItself = queue.autoHideControls
+                let atTheBottom = event.locationInWindow.y < 130
+                if clock.pointerMoved(to: NSEvent.mouseLocation, at: now, atTheBottom: atTheBottom) {
                     say("the mouse moved")
                     setVisible(true)
                 }
